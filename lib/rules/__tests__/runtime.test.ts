@@ -267,5 +267,9 @@ describe("rules-engine runtime", () => {
     expect(runtimeSupportStatus("node", "22-lts", new Date("2026-11-01T00:00:00Z"))).toBeNull();
     expect(runtimeSupportStatus("dotnet", "v8.0", new Date("2026-11-11T00:00:00Z"))).toEqual({ state: "ended", endDate: "2026-11-10" });
     expect(runtimeSupportStatus("java", "17", new Date())).toBeNull();
+    expect(runtimeSupportStatus("java", "17", new Date("2027-07-01T00:00:00Z"), "functionApp")).toEqual({ state: "ending", endDate: "2027-09-01" });
+    expect(runtimeSupportStatus("java", "11", new Date("2027-09-02T00:00:00Z"), "functionApp")).toEqual({ state: "ended", endDate: "2027-09-01" });
+    expect(runtimeSupportStatus("java", "21", new Date("2027-09-02T00:00:00Z"), "functionApp")).toBeNull();
+    expect(runtimeSupportStatus("java", "17", new Date("2027-09-02T00:00:00Z"), "appService")).toBeNull();
   });
 });

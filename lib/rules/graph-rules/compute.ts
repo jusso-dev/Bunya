@@ -70,6 +70,14 @@ const RUNTIME_END_OF_SUPPORT: Record<string, Record<string, string>> = {
   powershell: { "7.2": "2024-11-08", "7.4": "2026-11-10" },
 };
 
+// Service-specific runtime retirements that differ from the shared table above.
+const SERVICE_RUNTIME_END_OF_SUPPORT: Partial<Record<"appService" | "functionApp", Record<string, Record<string, string>>>> = {
+  functionApp: {
+    // Azure Updates #568586: Java 8, 11 and 17 in Azure Functions retire on 2027-09-01.
+    java: { "8": "2027-09-01", "11": "2027-09-01", "17": "2027-09-01" },
+  },
+};
+
 const RUNTIME_WARNING_DAYS = 90;
 
 function runtimeKey(runtime: string, version: string): string | null {
@@ -83,9 +91,12 @@ export function runtimeSupportStatus(
   runtime: string,
   version: string,
   now = new Date(),
+  serviceType?: "appService" | "functionApp",
 ): { state: "ended" | "ending"; endDate: string } | null {
   const key = runtimeKey(runtime, version);
-  const endDate = key ? RUNTIME_END_OF_SUPPORT[runtime]?.[key] : undefined;
+  const endDate = key
+    ? ((serviceType ? SERVICE_RUNTIME_END_OF_SUPPORT[serviceType]?.[runtime]?.[key] : undefined) ?? RUNTIME_END_OF_SUPPORT[runtime]?.[key])
+    : undefined;
   if (!endDate) return null;
   const days = (Date.parse(`${endDate}T00:00:00Z`) - now.getTime()) / 86_400_000;
   if (days <= 0) return { state: "ended", endDate };
@@ -108,7 +119,7 @@ export const computeRules: RuleEntry[] = [
         if (node.type !== "appService" && node.type !== "functionApp") return [];
         const { runtime, runtimeVersion } = node.properties as { runtime?: string; runtimeVersion?: string };
         if (!runtime || !runtimeVersion) return [];
-        const status = runtimeSupportStatus(runtime, runtimeVersion);
+        const status = runtimeSupportStatus(runtime, runtimeVersion, undefined, node.type);
         if (!status) return [];
         return [{
           nodeIds: [node.id],
