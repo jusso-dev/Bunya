@@ -25,10 +25,10 @@
     "e2e:pages": "playwright test --config playwright.pages.config.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "html-to-image": "1.11.13",
     "jszip": "^3.10.2",
-    "next": "16.5.2",
+    "next": "16.5.3",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "reactflow": "^11.11.4",
