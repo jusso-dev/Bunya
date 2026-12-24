@@ -51,6 +51,11 @@ Independent final local checks, after the review fix:
 
 Local pnpm is 10.11.0; workflows pin 10.33.0. Hosted CI and Linux Playwright are unverified. Full baseline gates were not run before implementation; focused dependency and regression mutation checks provide before/after evidence. Next dev's generated `AGENTS.md` heading adjustment is retained, as required by project instructions. No Cargo commands ran.
 
+Follow-up, 24 December 2026: two defects these designs describe were fixed on
+their own. NSG rules import without being widened or truncated (006, finding 2),
+and alerts without criteria are no longer written as resources (007, "Legacy
+diagrams"). The exports the designs propose remain unstarted.
+
 The audit below is historical evidence from before implementation, not the current completion state.
 
 ## Scope and evidence

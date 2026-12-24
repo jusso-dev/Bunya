@@ -78,5 +78,7 @@ and `pnpm compliance:sync` copies only the control IDs. Rules are tagged
 - Cost prediction or forecasting beyond indicative retail estimates
 - Ingesting tfsec/Trivy, KICS and TFLint AzureRM rules (see `project-docs/rules/SOURCES.md`)
 - Re-curating rules for PSRule, Checkov and Azure Naming Tool releases newer
-  than the pins, and the AzureRM 5.x provider (tracked by the nightly upstream
-  report)
+  than the pins (tracked by the nightly upstream report)
+- Exporting NSG rules (`plans/006-nsg-export-design.md`) and typed metric
+  alerts (`plans/007-typed-alert-design.md`): both are designed, neither is
+  started
