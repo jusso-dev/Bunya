@@ -648,7 +648,7 @@ Bunya is honest about scope. The full live list is at
   initiative instead ([#8](https://github.com/jusso-dev/Bunya/issues/8)).
 - AWS support, GCP support - permanently out of scope; the catalogue, rules and
   generators are built on Azure's resource model ([#10](https://github.com/jusso-dev/Bunya/issues/10)).
-- Rule sources are pinned (PSRule v1.47.0, Checkov 3.4.15, Azure Naming Tool
+- Rule sources are pinned (PSRule v1.47.0, Checkov 3.4.16, Azure Naming Tool
   v5.0.3) and the Terraform generator targets AzureRM 5.x. The nightly upstream
   report tracks newer releases until rules are re-curated.
 
