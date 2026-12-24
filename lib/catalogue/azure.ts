@@ -117,10 +117,10 @@ export function edgeRoleFor(scopeType: ServiceType): RoleName {
 export const GRANT_PRINCIPALS: ReadonlySet<ServiceType> = new Set(["appService", "functionApp", "userAssignedIdentity"]);
 export const GRANT_SCOPES: ReadonlySet<ServiceType> = new Set(["containerRegistry", "storageAccount", "keyVault"]);
 
-// Storage minimumTlsVersion: ARM writes "TLS1_2", Bunya stores "1.2".
-export function tlsVersionToArm(version: string): string {
-  return `TLS1_${version.split(".")[1]}`;
-}
+// Storage minimumTlsVersion. Azure Storage stopped accepting TLS 1.0 and 1.1 on
+// 3 February 2026, so 1.2 is what an account enforces whatever older diagrams
+// and imported templates say, and AzureRM 5 rejects the lower values.
+export const STORAGE_MIN_TLS_ARM = "TLS1_2";
 
 export function tlsVersionFromArm(value: string): string {
   return value.replace("TLS1_", "1.");
@@ -148,6 +148,11 @@ export function runtimeOfLinuxFx(stack: string): RuntimeName | undefined {
 export function runtimeOfWorker(worker: string): RuntimeName | undefined {
   const lower = worker.toLowerCase();
   return (Object.keys(RUNTIME_STACKS) as RuntimeName[]).find((name) => RUNTIME_STACKS[name].worker === lower);
+}
+
+// Registry names allow only letters and digits.
+export function registryName(name: string): string {
+  return name.replace(/[^A-Za-z0-9]/g, "");
 }
 
 // Azure SQL DTU capacity of each Standard service objective Bunya models.

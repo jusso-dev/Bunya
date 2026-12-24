@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { useGraphStore } from "@/lib/session/store";
 import { getServiceDefinition } from "@/lib/catalogue/services";
 import { describeObjectSchema, FieldDescriptor } from "@/lib/catalogue/introspect";
+import { canonicalRuntimeVersion, suggestedRuntimeVersion } from "@/lib/catalogue/runtimes";
 import { AZURE_REGIONS, GraphDocumentSchema, GraphNode } from "@/lib/graph/schema";
 import { FILENAME_STEM_MAX } from "@/lib/graph/filename";
 import { MAX_LITERAL } from "@/lib/graph/literal";
@@ -150,12 +151,21 @@ function NodeProperties({ node }: { node: GraphNode }) {
             field={field}
             schema={(def.propertiesSchema as { shape?: Record<string, FieldSchema> }).shape?.[field.name]}
             value={node.properties[field.name]}
-            onChange={(v) => updateNodeProperties(node.id, { [field.name]: v })}
+            onChange={(v) => updateNodeProperties(node.id, { [field.name]: v, ...matchingRuntimeVersion(node, field.name, v) })}
           />
         ))}
       </div>
     </section>
   );
+}
+
+// A version belongs to its runtime, so choosing another runtime also sets a
+// version of that one instead of leaving, say, Python "22-lts" behind.
+function matchingRuntimeVersion(node: GraphNode, field: string, runtime: unknown): Record<string, unknown> {
+  if (field !== "runtime" || (node.type !== "appService" && node.type !== "functionApp") || typeof runtime !== "string") return {};
+  if (canonicalRuntimeVersion(node.type, runtime, String(node.properties.runtimeVersion ?? "")) !== null) return {};
+  const runtimeVersion = suggestedRuntimeVersion(node.type, runtime);
+  return runtimeVersion ? { runtimeVersion } : {};
 }
 
 type FieldSchema = { safeParse: (value: unknown) => { success: boolean; data?: unknown } };

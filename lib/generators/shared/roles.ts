@@ -51,6 +51,12 @@ export function portableGrants(ctx: GeneratorContext): RoleGrant[] {
   return roleGrants(ctx).filter((grant) => !grant.drawn && GRANT_PRINCIPALS.has(grant.principal.type) && GRANT_SCOPES.has(grant.scope.type));
 }
 
+// Grants the shell scripts make themselves: a drawn edge from an app's own
+// identity. The included ARM template makes the others.
+export function scriptableGrant(grant: RoleGrant): boolean {
+  return !grant.drawn && (grant.principal.type === "appService" || grant.principal.type === "functionApp");
+}
+
 // Name suffix of a grant's resource. Key Vault grants were first written beside
 // the vault as "_secrets"; keeping that name keeps existing Terraform state and
 // Bicep deployments matching.

@@ -16,6 +16,6 @@ describe("generateMermaid", () => {
     if (!result.ok) throw new Error("expected ok");
     const content = result.files[0].content;
     expect(content).toContain("flowchart LR");
-    expect(content.split("\n").filter((l) => l.includes(":::"))).toHaveLength(fullStackGraph.nodes.length);
+    expect(content.split("\n").filter((l) => l.includes(":::"))).toHaveLength(fullStackGraph.nodes.length + 1); // plus the gateway's implicit subnet
   });
 });

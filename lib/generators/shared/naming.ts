@@ -1,5 +1,5 @@
 import type { ServiceType } from "@/lib/graph/schema";
-import { SUFFIXED_NAME_TYPES } from "@/lib/catalogue/azure";
+import { SUFFIXED_NAME_TYPES, registryName } from "@/lib/catalogue/azure";
 import { getServiceDefinition } from "@/lib/catalogue/services";
 
 function shortHash(input: string, length = 6): string {
@@ -19,6 +19,7 @@ export function terraformIdentifier(raw: string): string {
 // Globally unique services get a suffix seeded by the diagram, so two
 // diagrams using the same base name do not collide.
 export function azureResourceName(type: ServiceType, baseName: string, documentSeed: string): string {
+  if (type === "containerRegistry") return registryName(baseName) || "acr";
   if (!SUFFIXED_NAME_TYPES.has(type)) return baseName;
   const hash = shortHash(`${documentSeed}:${type}:${baseName}`);
   const max = getServiceDefinition(type).nameMaxLength;

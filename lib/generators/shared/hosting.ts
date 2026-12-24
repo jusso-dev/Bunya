@@ -1,6 +1,6 @@
 import { parseContainerImage, planFamily, type ContainerImage, type PlanFamily } from "@/lib/catalogue/app-service-plans";
 import type { GraphNode } from "@/lib/graph/schema";
-import { flexRuntimeVersion, siteIntegrationSubnet, sitePlan } from "@/lib/graph/topology";
+import { siteIntegrationSubnet, sitePlan, siteRuntimeVersion } from "@/lib/graph/topology";
 import { storagePublicNetwork } from "@/lib/catalogue/services";
 import { GeneratorContext, endpointZones, subnetVnet, targetOfType, targets, zoneVnets } from "./context";
 
@@ -20,8 +20,8 @@ export type SiteHosting = {
   userIdentities: GraphNode[];
   // FUNCTIONS_WORKER_RUNTIME / Flex runtime name.
   workerRuntime: string;
-  // Canonical Flex runtime version, the value validation checked.
-  flexVersion: string;
+  // Runtime version as Azure writes it, the value validation checked.
+  runtimeVersion: string;
   // Flex Consumption deploys packages from a blob container.
   flex: boolean;
   // Content share reached over the VNet because storage has no public
@@ -84,7 +84,7 @@ export function siteHosting(ctx: GeneratorContext, node: GraphNode): SiteHosting
     storage,
     userIdentities,
     workerRuntime: runtime === "dotnet" ? "dotnet-isolated" : runtime,
-    flexVersion: flexRuntimeVersion(runtime, String(node.properties.runtimeVersion)),
+    runtimeVersion: siteRuntimeVersion(node) ?? String(node.properties.runtimeVersion),
     flex: node.type === "functionApp" && family === "flex",
     privateContentShare: privateStorage && needsContentShare(family),
     storageEndpoints,

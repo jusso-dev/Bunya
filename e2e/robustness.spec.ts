@@ -24,6 +24,19 @@ test("document name is capped and the header stays on one line", async ({ page }
   expect(scrollWidth).toBeLessThanOrEqual(1600);
 });
 
+test("choosing another runtime also sets a version of that runtime", async ({ page }) => {
+  await page.getByRole("button", { name: "Add Web App (App Service)", exact: true }).click();
+  await page.locator(".react-flow__node").first().click();
+  const panel = page.locator("section.editor-properties");
+  const version = panel.locator("label", { hasText: "runtimeVersion" }).locator("input");
+  await expect(version).toHaveValue("22-lts");
+  await panel.locator("label", { hasText: /^runtime/ }).locator("select").selectOption("python");
+  await expect(version).toHaveValue("3.13");
+  await version.fill("3.12");
+  await panel.locator("label", { hasText: /^runtime/ }).locator("select").selectOption("node");
+  await expect(version).toHaveValue("24-lts");
+});
+
 test("an invalid number never reaches the saved diagram", async ({ page }) => {
   await page.getByRole("button", { name: "Add App Service Plan", exact: true }).click();
   await page.locator(".react-flow__node").first().click();

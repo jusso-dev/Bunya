@@ -20,7 +20,10 @@ import { apiVersion } from "./shared/api-versions";
 import { contentShareName, deploymentContainerName } from "./shared/hosting";
 import { privateEndpointTarget, subnetDelegations } from "@/lib/graph/topology";
 import { storagePublicNetwork } from "@/lib/catalogue/services";
-import { DIAGNOSTIC_SOURCES, tlsVersionToArm } from "@/lib/catalogue/azure";
+import { PUBLIC_IP_BODY, PUBLIC_IP_TYPE, WAF_POLICY_TYPE, gatewayOf, gatewayProperties, wafPolicyProperties } from "./shared/app-gateway";
+import { ALERT_NOT_EXPORTED } from "./shared/alerts";
+import { diagnosticSettings } from "./shared/diagnostics";
+import { ARM_TYPES, STORAGE_MIN_TLS_ARM } from "@/lib/catalogue/azure";
 
 function typed(armType: string): string {
   return `${armType}@${apiVersion(armType)}`;
@@ -44,11 +47,6 @@ function vmssComputerNamePrefix(name: string): string {
     .slice(0, 9)
     .replace(/-+$/, "");
   return cleaned || "vmss";
-}
-
-function alertSeverityNumber(severity: unknown): number {
-  const parsed = Number.parseInt(String(severity ?? "Sev2").replace(/^Sev/i, ""), 10);
-  return Number.isInteger(parsed) && parsed >= 0 && parsed <= 4 ? parsed : 2;
 }
 
 function emitResourceGroup(): string {
@@ -449,7 +447,6 @@ function emitStorageAccount(node: GraphNode, ctx: GeneratorContext): string {
   const sku = String(node.properties.sku);
   const kind = String(node.properties.kind);
   const allowPublic = node.properties.allowPublicAccess === true;
-  const tls = String(node.properties.minTlsVersion);
   return [
     autoComment(ctx, node.id, "//"),
     `resource ${ident} '${typed("Microsoft.Storage/storageAccounts")}' = {`,
@@ -460,7 +457,7 @@ function emitStorageAccount(node: GraphNode, ctx: GeneratorContext): string {
     `    name: '${sku}'`,
     `  }`,
     `  properties: {`,
-    `    minimumTlsVersion: '${tlsVersionToArm(tls)}'`,
+    `    minimumTlsVersion: '${STORAGE_MIN_TLS_ARM}'`,
     `    allowBlobPublicAccess: ${allowPublic}`,
     `    publicNetworkAccess: '${storagePublicNetwork(node.properties) ? "Enabled" : "Disabled"}'`,
     `    supportsHttpsTrafficOnly: true`,
@@ -610,27 +607,42 @@ function emitFrontDoor(node: GraphNode, ctx: GeneratorContext): string {
 
 function emitApplicationGateway(node: GraphNode, ctx: GeneratorContext): string {
   const ident = nodeRef(ctx, node.id);
-  const sku = String(node.properties.sku);
+  const gateway = gatewayOf(ctx, node);
+  const type = ARM_TYPES.applicationGateway;
+  const name = ctx.name(node.id);
+  const properties = gatewayProperties(gateway, {
+    subnetId: expr(`${nodeRef(ctx, gateway.subnet.id)}.id`),
+    publicIpId: expr(`${ident}_ip.id`),
+    wafPolicyId: expr(`${ident}_waf.id`),
+    // A gateway cannot refer to itself, so its parts are addressed by ID.
+    part: (collection, part) => expr(`resourceId('${type}/${collection}', '${name}', '${part}')`),
+    backendHostName: gateway.backend ? expr(`${nodeRef(ctx, gateway.backend.id)}.properties.defaultHostName`) : null,
+    certificateData: expr("appGatewayCertificate"),
+    certificatePassword: expr("appGatewayCertificatePassword"),
+  });
   return [
     autoComment(ctx, node.id, "//"),
-    `// Application Gateway shell. Configure listeners and pools per your topology.`,
-    `resource ${ident} '${typed("Microsoft.Network/applicationGateways")}' = {`,
-    `  name: '${ctx.name(node.id)}'`,
+    `resource ${ident}_ip '${typed(PUBLIC_IP_TYPE)}' = {`,
+    `  name: '${gateway.publicIpName}'`,
     `  location: location`,
-    `  properties: {`,
-    `    sku: {`,
-    `      name: '${sku}'`,
-    `      tier: '${sku}'`,
-    `      capacity: ${Number(node.properties.capacity)}`,
-    `    }`,
-    `    gatewayIPConfigurations: []`,
-    `    frontendIPConfigurations: []`,
-    `    frontendPorts: []`,
-    `    backendAddressPools: []`,
-    `    backendHttpSettingsCollection: []`,
-    `    httpListeners: []`,
-    `    requestRoutingRules: []`,
-    `  }`,
+    `  sku: ${toBicep({ ...PUBLIC_IP_BODY.sku }, 1)}`,
+    `  properties: ${toBicep({ ...PUBLIC_IP_BODY.properties }, 1)}`,
+    tagsLiteral(ctx, node),
+    `}`,
+    ...(gateway.waf
+      ? [
+          `resource ${ident}_waf '${typed(WAF_POLICY_TYPE)}' = {`,
+          `  name: '${gateway.wafPolicyName}'`,
+          `  location: location`,
+          `  properties: ${toBicep(wafPolicyProperties(), 1)}`,
+          tagsLiteral(ctx, node),
+          `}`,
+        ]
+      : []),
+    `resource ${ident} '${typed(type)}' = {`,
+    `  name: '${name}'`,
+    `  location: location`,
+    `  properties: ${toBicep(properties, 1)}`,
     tagsLiteral(ctx, node),
     `}`,
   ].filter(Boolean).join("\n");
@@ -739,32 +751,7 @@ function emitActionGroup(node: GraphNode, ctx: GeneratorContext): string {
 }
 
 function emitMonitorAlert(node: GraphNode, ctx: GeneratorContext): string {
-  const ident = nodeRef(ctx, node.id);
-  const actionGroup = targetOfType(ctx, node.id, "depends_on", "actionGroup");
-  const actionIdent = actionGroup ? nodeRef(ctx, actionGroup.id) : undefined;
-  return [
-    autoComment(ctx, node.id, "//"),
-    `// Monitor Alert ${ctx.name(node.id)}: add workload-specific metric/log criteria before production deployment.`,
-    ...(actionIdent ? [`// Routes to action group: ${actionIdent}`] : []),
-    `resource ${ident} '${typed("Microsoft.Insights/metricAlerts")}' = {`,
-    `  name: '${ctx.name(node.id)}'`,
-    `  location: 'global'`,
-    `  properties: {`,
-    `    description: '${String(node.properties.condition)}'`,
-    `    severity: ${alertSeverityNumber(node.properties.severity)}`,
-    `    enabled: ${node.properties.enabled !== false}`,
-    `    scopes: [resourceGroup().id]`,
-    `    evaluationFrequency: 'PT5M'`,
-    `    windowSize: 'PT5M'`,
-    `    criteria: {`,
-    `      'odata.type': 'Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria'`,
-    `      allOf: []`,
-    `    }`,
-    `    actions: [${actionIdent ? `{ actionGroupId: ${actionIdent}.id }` : ""}]`,
-    `  }`,
-    tagsLiteral(ctx, node),
-    `}`,
-  ].filter(Boolean).join("\n");
+  return `// Monitor Alert ${ctx.name(node.id)}: ${ALERT_NOT_EXPORTED}`;
 }
 
 function emitRoleAssignmentNode(node: GraphNode, ctx: GeneratorContext): string {
@@ -805,29 +792,37 @@ const EMITTERS: Record<ServiceType, (node: GraphNode, ctx: GeneratorContext) => 
 };
 
 function emitDiagnostics(ctx: GeneratorContext): string {
-  const blocks: string[] = [];
-  const seen = new Set<string>();
-  for (const edge of ctx.edges) {
-    const target = ctx.nodesById.get(edge.target)!;
-    if (edge.kind !== "diagnostic" || target.type !== "logAnalytics" || !DIAGNOSTIC_SOURCES.has(ctx.nodesById.get(edge.source)!.type)) continue;
-    const key = JSON.stringify([edge.source, edge.target]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const sIdent = nodeRef(ctx, edge.source);
-    const tIdent = nodeRef(ctx, target.id);
-    blocks.push(
-      [
+  return diagnosticSettings(ctx)
+    .map(({ source, workspace, logs, storageService }) => {
+      const sIdent = nodeRef(ctx, source.id);
+      const tIdent = nodeRef(ctx, workspace.id);
+      // Storage writes its logs per service, not on the account.
+      const scope = storageService ? `${sIdent}_${storageService}` : sIdent;
+      return [
+        ...(storageService
+          ? [
+              `resource ${scope} '${typed(`${ARM_TYPES.storageAccount}/${storageService}`)}' existing = {`,
+              `  parent: ${sIdent}`,
+              `  name: 'default'`,
+              `}`,
+              ``,
+            ]
+          : []),
         `resource ${sIdent}_to_${tIdent} '${typed("Microsoft.Insights/diagnosticSettings")}' = {`,
         `  name: '${sIdent}-to-${tIdent}'`,
-        `  scope: ${sIdent}`,
+        `  scope: ${scope}`,
         `  properties: {`,
         `    workspaceId: ${tIdent}.id`,
-        `    logs: [`,
-        `      {`,
-        `        categoryGroup: 'allLogs'`,
-        `        enabled: true`,
-        `      }`,
-        `    ]`,
+        ...(logs
+          ? [
+              `    logs: [`,
+              `      {`,
+              `        categoryGroup: 'allLogs'`,
+              `        enabled: true`,
+              `      }`,
+              `    ]`,
+            ]
+          : []),
         `    metrics: [`,
         `      {`,
         `        category: 'AllMetrics'`,
@@ -836,10 +831,9 @@ function emitDiagnostics(ctx: GeneratorContext): string {
         `    ]`,
         `  }`,
         `}`,
-      ].join("\n"),
-    );
-  }
-  return blocks.join("\n\n");
+      ].join("\n");
+    })
+    .join("\n\n");
 }
 
 function roleAssignment(ctx: GeneratorContext, grant: RoleGrant): string {
@@ -928,6 +922,18 @@ export function generateBicep(document: GraphDocument): GeneratorResult {
       `@secure()`,
       `@description('SSH public key for VM scale sets.')`,
       `param vmSshPublicKey string`,
+      ``,
+    );
+  }
+  if (ctx.hasGatewayCertificate) {
+    lines.push(
+      `@secure()`,
+      `@description('Base64-encoded PFX for the Application Gateway HTTPS listener.')`,
+      `param appGatewayCertificate string`,
+      ``,
+      `@secure()`,
+      `@description('Password of the PFX.')`,
+      `param appGatewayCertificatePassword string`,
       ``,
     );
   }

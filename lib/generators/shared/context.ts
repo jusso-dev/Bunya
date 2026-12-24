@@ -1,7 +1,7 @@
 // What every exporter knows about a diagram once it is validated and
 // implicitly expanded. Expansion gives every node a resource group, every
 // site a plan, every Function App a storage account, every Private Endpoint
-// a subnet and every Application Insights component a workspace; validation
+// and Application Gateway a subnet and every Application Insights component a workspace; validation
 // rejects subnets without a VNet and scale sets without a subnet. Exporters
 // rely on these instead of inventing placeholder names.
 import type { EdgeKind, GraphDocument, GraphEdge, GraphNode } from "@/lib/graph/schema";
@@ -25,6 +25,8 @@ export type GeneratorContext = {
   cycle: string[] | null;
   hasSql: boolean;
   hasVmss: boolean;
+  // An Application Gateway with an HTTPS listener needs a certificate at deployment.
+  hasGatewayCertificate: boolean;
   name(id: string): string;
   tags(node: GraphNode): Record<string, string>;
 };
@@ -57,6 +59,7 @@ export function buildGeneratorContext(source: GraphDocument): GeneratorContext {
     cycle: topo.ok ? null : topo.cycle,
     hasSql: document.nodes.some((node) => node.type === "sqlDatabase"),
     hasVmss: document.nodes.some((node) => node.type === "virtualMachineScaleSet"),
+    hasGatewayCertificate: document.nodes.some((node) => node.type === "applicationGateway" && node.properties.httpsListener !== false),
     name: (id) => resourceNames.get(id)!,
     tags: (node) => ({
       environment: document.metadata.environment,

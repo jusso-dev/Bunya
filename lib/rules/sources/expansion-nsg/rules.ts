@@ -34,8 +34,9 @@ function portMatches(range: string | undefined, port: string): boolean {
   return false;
 }
 
+// `prefix` may be a comma-separated list; one open entry opens the rule.
 function isInternetSource(prefix: string | undefined): boolean {
-  return prefix === "*" || prefix === "Internet" || prefix === "0.0.0.0/0" || prefix === "::/0";
+  return (prefix ?? "").split(",").some((part) => ["*", "internet", "any", "0.0.0.0/0", "::/0"].includes(part.trim().toLowerCase()));
 }
 
 function coversGatewayPorts(range: string | undefined): boolean {

@@ -26,5 +26,11 @@ az keyvault create --only-show-errors --resource-group "rg-first-cut" --name "kv
 
 # App Service app-first-cut
 az webapp create --only-show-errors --resource-group "rg-first-cut" --name "app-first-cut" --plan "plan-first-cut" --runtime "NODE:22-lts" --https-only true --public-network-access Enabled --assign-identity '[system]' >/dev/null
+az webapp config set --only-show-errors --resource-group "rg-first-cut" --name "app-first-cut" --always-on true --min-tls-version 1.2 >/dev/null
+
+# app-first-cut: Key Vault Secrets User on kv-first-cut-11vqlt
+principal_id=$(az webapp identity show --only-show-errors --resource-group "rg-first-cut" --name "app-first-cut" --query principalId -o tsv)
+scope_id=$(az resource show --only-show-errors --resource-group "rg-first-cut" --resource-type "Microsoft.KeyVault/vaults" --name "kv-first-cut-11vqlt" --query id -o tsv)
+az role assignment create --only-show-errors --assignee-object-id "$principal_id" --assignee-principal-type ServicePrincipal --role "Key Vault Secrets User" --scope "$scope_id" >/dev/null
 "
 `;
