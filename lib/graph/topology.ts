@@ -1,8 +1,8 @@
 import type { GraphDocument, GraphNode, ServiceType } from "./schema";
 import { isServerlessPlan, parseContainerImage, planFamily } from "@/lib/catalogue/app-service-plans";
 import { canonicalRuntimeVersion, runtimeLabel, suggestedRuntimeVersion, type SiteType } from "@/lib/catalogue/runtimes";
-import { storagePublicNetwork } from "@/lib/catalogue/services";
-import { PRIVATE_LINK_TARGETS, privateDnsZoneFor, registryName } from "@/lib/catalogue/azure";
+import { getServiceDefinition, storagePublicNetwork } from "@/lib/catalogue/services";
+import { ARM_TYPES, PRIVATE_LINK_TARGETS, privateDnsZoneFor, registryName } from "@/lib/catalogue/azure";
 
 // Azure placement rules Bunya can draw. A Virtual Network holds only subnets
 // (VNet-injected services join a subnet through a network edge), an App
@@ -284,10 +284,11 @@ function hostingProblems(document: GraphDocument): TopologyProblem[] {
   return problems;
 }
 
-// The apps an Application Gateway forwards to, whichever edge kind draws it.
+// The apps an Application Gateway forwards to: those joined by a network edge.
+// A dependency only orders the deployment; it must never publish an app.
 export function gatewayBackends(document: GraphDocument, gateway: GraphNode): GraphNode[] {
   const byId = new Map(document.nodes.map((node) => [node.id, node]));
-  const targets = document.edges.filter((edge) => edge.source === gateway.id).map((edge) => byId.get(edge.target));
+  const targets = document.edges.filter((edge) => edge.source === gateway.id && edge.kind === "network").map((edge) => byId.get(edge.target));
   return [...new Set(targets)].filter((target): target is GraphNode => isSite(target));
 }
 
@@ -314,12 +315,16 @@ function gatewayProblems(document: GraphDocument): TopologyProblem[] {
       if (others.length > 0) {
         problems.push({ nodeIds: [gateway.id, subnet.id, ...others.map((node) => node.id)], message: `${label(gateway)} needs a subnet of its own, but ${label(subnet)} also holds ${others.map(label).join(", ")}; Azure allows only Application Gateways in that subnet.`, kind: "azure" });
       }
-      // Azure reserves five addresses, and each instance takes one.
-      const range = parseCidr(subnet.properties.addressPrefix);
-      const capacity = Number(gateway.properties.capacity);
-      if (range && range.end - range.start + 1 - 5 < capacity) {
-        problems.push({ nodeIds: [gateway.id, subnet.id], message: `${label(subnet)} (${String(subnet.properties.addressPrefix)}) is too small for the ${capacity} instance${capacity === 1 ? "" : "s"} of ${label(gateway)}; Microsoft recommends a /24.`, kind: "azure" });
-      }
+    }
+  }
+  for (const subnet of document.nodes.filter((node) => node.type === "subnet")) {
+    const sharing = [...new Set(members(subnet.id))].filter((node) => node.type === "applicationGateway");
+    if (sharing.length === 0) continue;
+    // Azure reserves five addresses, and each instance of every gateway in the subnet takes one.
+    const range = parseCidr(subnet.properties.addressPrefix);
+    const capacity = sharing.reduce((sum, gateway) => sum + Number(gateway.properties.capacity), 0);
+    if (range && range.end - range.start + 1 - 5 < capacity) {
+      problems.push({ nodeIds: [...sharing.map((gateway) => gateway.id), subnet.id], message: `${label(subnet)} (${String(subnet.properties.addressPrefix)}) is too small for the ${capacity} instance${capacity === 1 ? "" : "s"} of ${sharing.map(label).join(", ")}; Microsoft recommends a /24.`, kind: "azure" });
     }
   }
   return problems;
@@ -337,6 +342,43 @@ function retiredProblems(document: GraphDocument): TopologyProblem[] {
     }
     return [];
   });
+}
+
+// Azure allows one resource of a type per name: within its Virtual Network for
+// a subnet, everywhere for a name that is part of a public address, otherwise
+// within its Resource Group.
+function nameProblems(document: GraphDocument): TopologyProblem[] {
+  const byId = new Map(document.nodes.map((node) => [node.id, node]));
+  const fallback = document.nodes.find((node) => node.type === "resourceGroup")?.id ?? "";
+  const scopeOf = (node: GraphNode): string => {
+    if (node.type === "subnet") return subnetVirtualNetwork(document, node)?.id ?? "";
+    // Bunya names a database's server after the database.
+    if (node.type === "resourceGroup" || node.type === "sqlDatabase" || getServiceDefinition(node.type).azureNamePattern.endsWith("global")) return "";
+    let parent = node.parentId ? byId.get(node.parentId) : undefined;
+    while (parent && parent.type !== "resourceGroup") parent = parent.parentId ? byId.get(parent.parentId) : undefined;
+    return parent?.id ?? fallback;
+  };
+  const byName = new Map<string, GraphNode[]>();
+  for (const node of document.nodes) {
+    // Exports name role assignments themselves and leave alerts out.
+    if (node.type === "roleAssignment" || node.type === "monitorAlert") continue;
+    const name = node.type === "privateDnsZone" ? String(node.properties.zoneName) : node.type === "containerRegistry" ? registryName(node.resourceName) : node.resourceName;
+    const key = `${ARM_TYPES[node.type]}|${scopeOf(node)}|${name}`.toLowerCase();
+    byName.set(key, [...(byName.get(key) ?? []), node]);
+  }
+  return [...byName.values()].filter((nodes) => nodes.length > 1).map((nodes) => ({
+    nodeIds: nodes.map((node) => node.id),
+    message: nodes[0].type === "sqlDatabase"
+      ? `${nodes.map(label).join(" and ")} have the same name, and Bunya names each database's server after it; rename one in the inspector.`
+      : `${nodes.map(label).join(" and ")} would be the same resource in Azure; ${nodes[0].type === "privateDnsZone" ? "keep one zone and connect it to both" : "rename one in the inspector"}.`,
+    kind: nodes[0].type === "sqlDatabase" ? "bunya" : "azure",
+  }));
+}
+
+// Every address range of a VNet; a subnet may sit in any of them.
+export function addressSpaces(vnet: GraphNode): unknown[] {
+  const { addressSpace, additionalAddressSpaces } = vnet.properties;
+  return [addressSpace, ...(Array.isArray(additionalAddressSpaces) ? additionalAddressSpaces : [])];
 }
 
 export function topologyProblems(document: GraphDocument): TopologyProblem[] {
@@ -370,8 +412,7 @@ export function topologyProblems(document: GraphDocument): TopologyProblem[] {
 
   for (const [vnetId, subnets] of subnetsByVnet) {
     const vnet = byId.get(vnetId)!;
-    // A subnet may sit in any of the VNet's address ranges.
-    const spaces = [vnet.properties.addressSpace, ...(Array.isArray(vnet.properties.additionalAddressSpaces) ? vnet.properties.additionalAddressSpaces : [])]
+    const spaces = addressSpaces(vnet)
       .map(parseCidr)
       .filter((space): space is Cidr => space !== null);
     const ranges = subnets.map((subnet) => ({ subnet, range: parseCidr(subnet.properties.addressPrefix) }));
@@ -414,7 +455,7 @@ export function topologyProblems(document: GraphDocument): TopologyProblem[] {
     }
   }
 
-  problems.push(...hostingProblems(document), ...gatewayProblems(document), ...retiredProblems(document));
+  problems.push(...nameProblems(document), ...hostingProblems(document), ...gatewayProblems(document), ...retiredProblems(document));
   return problems;
 }
 

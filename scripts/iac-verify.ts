@@ -77,20 +77,50 @@ function variants(base: Case, only?: string): Case[] {
   return cases;
 }
 
+const node = (id: string, of: ServiceType, resourceName: string, parentId?: string, properties: Record<string, unknown> = {}): GraphNode => ({
+  id,
+  type: of,
+  name: id,
+  resourceName,
+  parentId,
+  position: { x: 0, y: 0 },
+  properties: { ...getServiceDefinition(of).defaultProperties, ...properties },
+});
+
+// Resources that compete for one name or address range: two gateways with
+// long, nearly equal names, an endpoint in the same small VNet, and one
+// account logging to two workspaces.
+function crowded(): Case {
+  const long = "agw-".padEnd(79, "x");
+  return {
+    name: "crowded",
+    document: {
+      schemaVersion: 1,
+      metadata: { ...firstCutGraph.metadata, name: "crowded", resourceGroupName: "rg-crowded" },
+      nodes: [
+        node("rg", "resourceGroup", "rg-crowded"),
+        node("vnet", "virtualNetwork", "vnet-main", "rg", { addressSpace: "10.1.0.0/24" }),
+        node("agw-a", "applicationGateway", `${long}a`, "rg"),
+        node("agw-b", "applicationGateway", `${long}b`, "rg"),
+        node("pe", "privateEndpoint", "pe-main", "rg"),
+        node("st", "storageAccount", "stmain", "rg"),
+        node("log-a", "logAnalytics", "log-a", "rg"),
+        node("log-b", "logAnalytics", "log-b", "rg"),
+      ],
+      edges: [
+        { id: "e-pe", source: "pe", target: "st", kind: "network" },
+        { id: "e-log-a", source: "st", target: "log-a", kind: "diagnostic" },
+        { id: "e-log-b", source: "st", target: "log-b", kind: "diagnostic" },
+      ],
+    },
+  };
+}
+
 // One small diagram per service, so the scripts that otherwise hand over to the
 // ARM template also emit that service's own create commands.
 function singles(): Case[] {
   // Role assignments are comments without a principal, and a resource group is in every case.
   return SERVICE_TYPES.filter((type) => type !== "roleAssignment" && type !== "resourceGroup").map((type) => {
-    const node = (id: string, of: ServiceType, resourceName: string, parentId?: string, properties: Record<string, unknown> = {}): GraphNode => ({
-      id,
-      type: of,
-      name: id,
-      resourceName,
-      parentId,
-      position: { x: 0, y: 0 },
-      properties: { ...getServiceDefinition(of).defaultProperties, ...properties },
-    });
     const network = [node("vnet", "virtualNetwork", "vnet-main", "rg"), node("snet", "subnet", "snet-main", "vnet")];
     const nodes = [node("rg", "resourceGroup", "rg-single"), ...network.filter((item) => item.type !== type), node("it", type, `it-${type.toLowerCase()}`, type === "subnet" ? "vnet" : "rg", type === "networkSecurityGroup" ? { defaultDeny: false } : {})];
     const edges: GraphDocument["edges"] = [];
@@ -125,6 +155,7 @@ async function allCases(): Promise<Case[]> {
     { name: "full-stack", document: withoutNsg(fullStackGraph) },
     { name: "hosting", document: hostingGraph },
     { name: "no-sql", document: noSqlGraph },
+    crowded(),
     ...STARTER_TEMPLATES.map((template) => ({ name: `template-${template.id}`, document: withoutNsg(template.document) })),
   ];
   const single = singles();
@@ -175,7 +206,9 @@ run("iac", async () => {
   const generated: Record<(typeof FORMATS)[number], string[]> = { terraform: [], bicep: [], arm: [], azcli: [], powershell: [] };
   const seen = new Set<string>();
   let blocked = 0;
-  for (const item of (await allCases()).filter((candidate) => !only || candidate.name.includes(only))) {
+  const cases = (await allCases()).filter((candidate) => !only || candidate.name.includes(only));
+  if (cases.length === 0) throw new Error(`No case has "${only}" in its name.`);
+  for (const item of cases) {
     for (const id of FORMATS) {
       const result = OUTPUTS.find((output) => output.id === id)!.generate(item.document, {});
       if (!result.ok) {
@@ -241,14 +274,20 @@ run("iac", async () => {
     await pool(generated.arm.filter((name) => !name.includes("--")), async (name) => {
       const file = path.join(work, "arm", name, "main.bicep");
       await fs.mkdir(path.dirname(file), { recursive: true });
-      await sh(bicep, ["decompile", path.join(out, "arm", name, "azuredeploy.json"), "--outfile", file, "--force"], work);
+      const decompiled = await sh(bicep, ["decompile", path.join(out, "arm", name, "azuredeploy.json"), "--outfile", file, "--force"], work);
+      if (!(await fs.stat(file).catch(() => null))) {
+        report("bicep decompile", name, decompiled.output);
+        return;
+      }
       const result = await sh(bicep, ["build", file, "--stdout"], work);
       // Not defects in the template: the decompiler leaves IDs it cannot match
       // to a declared resource as strings, in dependsOn (BCP034) and as the
       // scope of a storage service's diagnostics (BCP036), and identities
       // declare an empty properties object (BCP073).
       const found = diagnostics(result.output, /BCP034|BCP036: The property "scope"|BCP073/);
-      if (found || result.code === null) report("arm", name, found || result.output);
+      // A failure must come with a diagnostic, even an ignored one, to be explained.
+      const unexplained = result.code !== 0 && !diagnostics(result.output);
+      if (found || unexplained) report("arm", name, found || result.output);
     });
   }
 

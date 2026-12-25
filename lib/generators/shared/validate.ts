@@ -47,6 +47,9 @@ export function validateGeneration(document: GraphDocument, deployment = true): 
             ? new Set(["publisherEmail"])
             : undefined;
       assertExportLiterals(properties, `${node.name} "${node.resourceName}"`, emailKeys);
+      if (deployment && node.type === "networkSecurityGroup" && (properties.omittedRules as string[]).length > 0) {
+        throw new Error(`Network Security Group "${node.resourceName}" was imported without some of its rules, which Bunya could not read (${(properties.omittedRules as string[]).slice(0, 5).join(", ")}). Export is blocked so an NSG missing them does not replace yours; the diagram and JSON export still work. Clear omittedRules in the inspector only if you do not need them.`);
+      }
       if (deployment && node.type === "networkSecurityGroup" && (
         properties.defaultDeny !== false || (properties.inboundRules as unknown[]).length > 0 ||
         (properties.outboundRules as unknown[]).length > 0 || parsed.edges.some((edge) => edge.source === node.id || edge.target === node.id)

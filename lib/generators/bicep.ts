@@ -792,14 +792,17 @@ const EMITTERS: Record<ServiceType, (node: GraphNode, ctx: GeneratorContext) => 
 };
 
 function emitDiagnostics(ctx: GeneratorContext): string {
-  return diagnosticSettings(ctx)
-    .map(({ source, workspace, logs, storageService }) => {
+  const settings = diagnosticSettings(ctx);
+  return settings
+    .map(({ source, workspace, logs, storageService }, index) => {
       const sIdent = nodeRef(ctx, source.id);
       const tIdent = nodeRef(ctx, workspace.id);
       // Storage writes its logs per service, not on the account.
       const scope = storageService ? `${sIdent}_${storageService}` : sIdent;
+      // Declared once, however many workspaces its logs go to.
+      const declares = storageService && settings.findIndex((setting) => setting.source.id === source.id) === index;
       return [
-        ...(storageService
+        ...(declares
           ? [
               `resource ${scope} '${typed(`${ARM_TYPES.storageAccount}/${storageService}`)}' existing = {`,
               `  parent: ${sIdent}`,

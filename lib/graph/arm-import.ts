@@ -152,19 +152,20 @@ function describeArmResource(written: ArmResource, index: number): string {
 // resource (and everything nested in it) out of the diagram, or null to keep it.
 // A condition is kept only when it evaluates to exactly true; Bunya never
 // guesses, so unresolved or nonboolean results are left out and reported.
-function controlFlowSkip(written: ArmResource, evaluator: Evaluator): string | null {
+// `absent` means the template itself says it is not deployed.
+function controlFlowSkip(written: ArmResource, evaluator: Evaluator): { reason: string; absent: boolean } | null {
   if (written.condition !== undefined) {
     const condition = evaluator.evaluate(written.condition);
     if (condition === UNRESOLVED) {
-      return "its condition depends on values only known at deployment, which Bunya cannot evaluate";
+      return { reason: "its condition depends on values only known at deployment, which Bunya cannot evaluate", absent: false };
     }
-    if (typeof condition !== "boolean") return "its condition is not true or false";
-    if (!condition) return "its condition evaluates to false";
+    if (typeof condition !== "boolean") return { reason: "its condition is not true or false", absent: false };
+    if (!condition) return { reason: "its condition evaluates to false", absent: true };
   }
   if (written.copy !== undefined) {
     const count = evaluator.evaluate(asRecord(written.copy).count);
-    if (count === 0) return "its copy count is 0, so nothing is deployed";
-    return "it is a copy loop and Bunya does not expand loops, so draw one resource for each instance yourself";
+    if (count === 0) return { reason: "its copy count is 0, so nothing is deployed", absent: true };
+    return { reason: "it is a copy loop and Bunya does not expand loops, so draw one resource for each instance yourself", absent: false };
   }
   return null;
 }
@@ -179,10 +180,19 @@ function flattenResources(
   resources.forEach((value, index) => {
     const written = asRecord(value) as ArmResource;
     if (written.existing === true) return;
-    const skipReason = controlFlowSkip(written, evaluator);
-    if (skipReason) {
+    const skip = controlFlowSkip(written, evaluator);
+    if (skip) {
       const nested = nestedCount(written);
-      warnings.push(`${describeArmResource(written, index)} was left out: ${skipReason}.${nested > 0 ? ` Its ${nested} nested resource${nested === 1 ? "" : "s"} were left out too.` : ""}`);
+      warnings.push(`${describeArmResource(written, index)} was left out: ${skip.reason}.${nested > 0 ? ` Its ${nested} nested resource${nested === 1 ? "" : "s"} were left out too.` : ""}`);
+      const child = String(written.type).toLowerCase();
+      if (!skip.absent && (parent ? `${parent.type}/${child}`.toLowerCase() : child) === NSG_RULE_TYPE) {
+        // Keep an empty entry, so its NSG still knows a rule is missing.
+        const writtenName = String(written.name);
+        const named = evaluator.evaluateLenient(written.name);
+        const nsgName = parent?.fullName ?? ((typeof named === "string" && !isExpression(named) && named.split("/")[0]) || cleanName(writtenName, ""));
+        const name = cleanName(writtenName, `rule-${index + 1}`);
+        out.push({ raw: { type: NSG_RULE_TYPE, name }, expanded: {}, type: NSG_RULE_TYPE, name, fullName: `${nsgName}/${name}`, parentName: nsgName });
+      }
       return;
     }
     const rawType = resolvedString(evaluator.evaluate(written.type));
@@ -511,7 +521,7 @@ function armProperties(type: ServiceType, resource: FlatArmResource, allResource
       };
     }
     case "networkSecurityGroup": {
-      const rules = nsgRules(resource, allResources, warnings);
+      const { rules, omitted } = nsgRules(resource, allResources, warnings);
       if (rules.length > 0) {
         warnings.push(`Network Security Group ${resource.name}: its ${rules.length} rule${rules.length === 1 ? " is" : "s are"} shown in the inspector, but deployment exports do not emit NSG rules yet, so they stay blocked while the NSG has rules or subnets.`);
       }
@@ -521,6 +531,7 @@ function armProperties(type: ServiceType, resource: FlatArmResource, allResource
         defaultDeny: false,
         inboundRules: rules.filter((rule) => rule.direction === "Inbound"),
         outboundRules: rules.filter((rule) => rule.direction === "Outbound"),
+        omittedRules: omitted,
       };
     }
     case "frontDoor":
@@ -538,7 +549,7 @@ function armProperties(type: ServiceType, resource: FlatArmResource, allResource
 // stands for itself), so it is not kept as if it were.
 const EXACT_NAMES: Partial<Record<ServiceType, RegExp>> = {
   storageAccount: /^[a-z0-9]{3,24}$/,
-  keyVault: /^[A-Za-z](?:-?[A-Za-z0-9]){2,23}$/,
+  keyVault: /^(?=.{3,24}$)[A-Za-z](?:-?[A-Za-z0-9])+$/,
 };
 
 const NSG_PROTOCOLS: Record<string, string> = { tcp: "Tcp", udp: "Udp", icmp: "Icmp", "*": "*" };
@@ -546,19 +557,26 @@ const NSG_RULE_TYPE = "microsoft.network/networksecuritygroups/securityrules";
 
 // Rules declared inside the NSG and as child resources. ARM writes a prefix or
 // port as one value or a list; Bunya keeps lists comma-separated. A rule Bunya
-// cannot represent is left out with a note, never widened to "any".
+// cannot represent is left out and listed in `omitted`, never widened to "any".
 function nsgRules(nsg: FlatArmResource, allResources: FlatArmResource[], warnings: string[]) {
   const children = allResources.filter(
     (candidate) => candidate.type.toLowerCase() === NSG_RULE_TYPE && (candidate.parentName ?? candidate.fullName.split("/")[0]).toLowerCase() === nsg.fullName.toLowerCase(),
   );
+  const written = asRecord(nsg.raw.properties);
   const declared = [
-    ...asArray(asRecord(nsg.raw.properties).securityRules).map((value) => ({ name: asString(asRecord(value).name), properties: asRecord(asRecord(value).properties) })),
+    ...asArray(written.securityRules).map((value) => ({ name: asString(asRecord(value).name), properties: asRecord(asRecord(value).properties) })),
     ...children.map((child) => ({ name: child.name.split("/").at(-1), properties: asRecord(child.raw.properties) })),
   ];
   const oneOf = <T extends string>(value: unknown, allowed: readonly T[]): T | undefined =>
     allowed.find((candidate) => candidate.toLowerCase() === asString(value)?.toLowerCase());
 
-  return declared.flatMap(({ name, properties: p }) => {
+  const omitted: string[] = [];
+  // The whole list can come from a parameter or a copy loop.
+  if (isExpression(nsg.raw.properties) || (written.securityRules && !Array.isArray(written.securityRules)) || asArray(written.copy).some((loop) => asRecord(loop).name === "securityRules")) {
+    warnings.push(`Network Security Group ${nsg.name}: its rules are a copy loop or only known at deployment, so they were left out; checks on this NSG do not cover them.`);
+    omitted.push("securityRules");
+  }
+  const rules = declared.flatMap(({ name, properties: p }) => {
     // The single value and the list are alternatives; undefined when neither is readable.
     const listed = (single: unknown, many: unknown): string | undefined => {
       const values = [...asArray(many), ...(single === undefined || single === "" ? [] : [single])];
@@ -573,11 +591,12 @@ function nsgRules(nsg: FlatArmResource, allResources: FlatArmResource[], warning
     const destination = listed(p.destinationAddressPrefix, p.destinationAddressPrefixes);
     const ports = listed(p.destinationPortRange, p.destinationPortRanges);
     const sourcePorts = listed(p.sourcePortRange, p.sourcePortRanges) ?? "*";
-    const label = name ?? (priority === undefined ? "unnamed" : `rule-${priority}`);
+    const label = name && !isExpression(name) ? name : (priority === undefined ? "unnamed" : `rule-${priority}`);
     if (!direction || !access || priority === undefined || !protocol || !source || !destination || !ports) {
       const usesGroups = asArray(p.sourceApplicationSecurityGroups).length + asArray(p.destinationApplicationSecurityGroups).length > 0;
-      const reason = usesGroups ? "application security groups are not modelled" : !protocol ? `protocol "${asString(p.protocol) ?? ""}" is not modelled` : "a setting is missing or only known at deployment";
+      const reason = usesGroups ? "application security groups are not modelled" : !protocol && resolvedString(p.protocol) ? `protocol "${resolvedString(p.protocol)}" is not modelled` : "a setting is missing or only known at deployment";
       warnings.push(`Network Security Group ${nsg.name}: rule "${label}" was left out because ${reason}; checks on this NSG do not cover it.`);
+      omitted.push(label);
       return [];
     }
     if (sourcePorts !== "*") {
@@ -594,6 +613,7 @@ function nsgRules(nsg: FlatArmResource, allResources: FlatArmResource[], warning
       destinationPortRange: ports,
     }];
   });
+  return { rules, omitted };
 }
 
 // The agent is installed as an extension, inline in the scale set's
@@ -1071,7 +1091,12 @@ function inferEdges(resources: ImportedResource[], allResources: FlatArmResource
       );
       const connectionProps = asRecord(connection.properties);
       const target = connectionProps.privateLinkServiceId;
-      addEdge(edges, node, findReferencedNode(target, resources) ?? databaseOfServer(target, resources), "network");
+      if (isExpression(target) && /\bif\s*\(/i.test(String(target))) {
+        // Either branch may be deployed; drawing one would be a guess.
+        warnings.push(`Private Endpoint ${flat.name}: the service it connects to depends on values only known at deployment, so it is not connected; draw a network edge to the right one.`);
+      } else {
+        addEdge(edges, node, findReferencedNode(target, resources) ?? databaseOfServer(target, resources), "network");
+      }
     }
   }
   return edges;

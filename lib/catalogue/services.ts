@@ -62,6 +62,9 @@ export const nsgSchema = z.object({
   defaultDeny: z.boolean().default(true),
   inboundRules: z.array(nsgRuleSchema).default([]),
   outboundRules: z.array(nsgRuleSchema).default([]),
+  // Rules an import could not represent. They keep deployment exports blocked:
+  // an NSG missing a rule is not one without rules.
+  omittedRules: z.array(z.string()).default([]),
 });
 
 export const privateEndpointSchema = z.object({

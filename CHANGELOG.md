@@ -14,8 +14,8 @@ exports that looked complete but could not be deployed:
 
 - **Application Gateway** was an empty shell in every format. It now exports with
   its public IP, a WAF policy in Prevention mode, a dedicated subnet, a health
-  probe, the connected app as backend, and an HTTPS listener (certificate
-  supplied at deployment) with an HTTP redirect.
+  probe, the app joined by a network edge as backend, and an HTTPS listener
+  (certificate supplied at deployment) with an HTTP redirect.
 - **Diagnostic settings** asked for logs on storage accounts and scale sets,
   which have none, and failed the deployment. Storage logs now attach to the
   blob service, and scale sets send metrics.
@@ -35,6 +35,12 @@ exports that looked complete but could not be deployed:
   longer creates, are refused. Storage exports a TLS 1.2 minimum. Container
   Registry names drop characters Azure does not allow. Terraform uses the
   storage `public_network_access` attribute (AzureRM 5.5 or later).
+- Two resources Azure would treat as one (same type and name) are refused, and
+  long storage and Key Vault names that differ only at the end stay distinct.
+- Implicit subnets use every address range of the VNet, share a small one, and
+  take a name no other subnet has.
+- The az CLI scripts pass passwords and certificates to `az` on stdin instead of
+  as arguments, which other processes can read.
 
 ### ARM import
 
@@ -42,8 +48,8 @@ exports that looked complete but could not be deployed:
   so a rule open to the internet through a later entry was not reported.
 - `TCP` and other spellings no longer become "any protocol", rules declared as
   child resources are read, and a rule Bunya cannot represent is left out with a
-  note instead of being widened.
-
+  note instead of being widened. The NSG lists such rules in `omittedRules`,
+  which keeps deployment exports blocked.
 - A Private Endpoint to an Azure SQL server connects to that server's database.
   An endpoint with no service in the diagram is no longer exported with an empty
   target.

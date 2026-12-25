@@ -2,8 +2,9 @@ import { describe, expect, it } from "vitest";
 import { runRules } from "@/lib/rules/runtime";
 import { generateArm } from "@/lib/generators/arm";
 import { parseArmTemplate } from "./arm-import";
+import type { GraphDocument } from "./schema";
 
-const nsg = (rules: unknown[], extra: unknown[] = []) =>
+const nsg = (rules: unknown, extra: unknown[] = []) =>
   JSON.stringify({
     $schema: "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
     contentVersion: "1.0.0.0",
@@ -23,6 +24,11 @@ function imported(template: string) {
   if (!result.ok) throw new Error(result.reason);
   const node = result.document.nodes.find((candidate) => candidate.type === "networkSecurityGroup")!;
   return { document: result.document, warning: result.warning ?? "", inbound: node.properties.inboundRules as Record<string, unknown>[] };
+}
+
+function exportReason(document: GraphDocument): string {
+  const generated = generateArm(document);
+  return generated.ok ? "" : generated.reason;
 }
 
 describe("importing NSG rules", () => {
@@ -51,14 +57,43 @@ describe("importing NSG rules", () => {
     ["application security groups", { sourceAddressPrefix: undefined, sourceApplicationSecurityGroups: [{ id: "x" }] }, /application security groups/],
     ["a value only known at deployment", { destinationPortRange: "[reference('x').port]" }, /only known at deployment/],
   ])("leaves out a rule with %s and says so, never widening it", (_, properties, message) => {
-    const { inbound, warning } = imported(nsg([rule("odd", properties)]));
+    const { document, inbound, warning } = imported(nsg([rule("odd", properties)]));
     expect(inbound).toEqual([]);
     expect(warning).toMatch(message);
+    expect(exportReason(document)).toContain("imported without some of its rules, which Bunya could not read (odd)");
+  });
+
+  const child = (name: string, extra: Record<string, unknown>) => ({ type: "Microsoft.Network/networkSecurityGroups/securityRules", apiVersion: "2023-11-01", name, properties: rule("x", {}).properties, ...extra });
+
+  // An NSG missing its rules must not be exported as one that has none.
+  it.each([
+    ["a list from a parameter", nsg("[parameters('rules')]")],
+    ["a child rule in a copy loop", nsg([], [child("[concat('nsg-app/', copyIndex())]", { copy: { name: "loop", count: 3 } })])],
+    ["a child rule with an unknown condition", nsg([], [child("nsg-app/rdp", { condition: "[parameters('open')]" })])],
+  ])("blocks export after leaving out %s", (_, template) => {
+    const { document, inbound, warning } = imported(template);
+    expect(inbound).toEqual([]);
+    expect(warning).toContain("left out");
+    expect(exportReason(document)).toContain("imported without some of its rules");
+  });
+
+  it("still exports an NSG that has no rules, or only one the template turns off", () => {
+    expect(exportReason(imported(nsg([])).document)).toBe("");
+    expect(exportReason(imported(nsg([], [child("nsg-app/rdp", { condition: false })])).document)).toBe("");
+  });
+
+  it("keeps a rule whose name is only known at deployment", () => {
+    expect(imported(nsg([rule("[parameters('name')]", {})])).inbound).toEqual([expect.objectContaining({ name: "rule-200" })]);
+  });
+
+  it("reports an outbound list that includes the internet", () => {
+    const { document } = imported(nsg([rule("out", { direction: "Outbound", destinationAddressPrefix: undefined, destinationAddressPrefixes: ["10.0.0.0/8", "0.0.0.0/0"] })]));
+    expect(runRules(document).some((finding) => finding.ruleId === "BUNYA.NET.NSG-OUTBOUND-INTERNET-WIDE-OPEN")).toBe(true);
   });
 });
 
 describe("importing a Private Endpoint to Azure SQL", () => {
-  const template = (resources: unknown[]) => JSON.stringify({ $schema: "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#", contentVersion: "1.0.0.0", resources });
+  const template = (resources: unknown[], parameters = {}) => JSON.stringify({ $schema: "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#", contentVersion: "1.0.0.0", parameters, resources });
   const endpoint = {
     type: "Microsoft.Network/privateEndpoints",
     apiVersion: "2023-11-01",
@@ -77,6 +112,19 @@ describe("importing a Private Endpoint to Azure SQL", () => {
     expect(generateArm(result.document).ok).toBe(true);
   });
 
+  it("does not guess between servers when only the deployment decides", () => {
+    const other = [{ ...server, name: "srv-b" }, { ...database, name: "srv-b/orders" }];
+    const conditional = structuredClone(endpoint);
+    conditional.properties.privateLinkServiceConnections[0].properties.privateLinkServiceId = "[if(parameters('useB'), resourceId('Microsoft.Sql/servers', 'srv-b'), resourceId('Microsoft.Sql/servers', 'srv-app'))]";
+    const targetWith = (parameter: Record<string, unknown>) => {
+      const result = parseArmTemplate(template([server, database, ...other, conditional], { useB: { type: "bool", ...parameter } }));
+      if (!result.ok) throw new Error(result.reason);
+      return { warning: result.warning, targets: result.document.edges.filter((edge) => edge.kind === "network").length };
+    };
+    expect(targetWith({})).toEqual({ targets: 0, warning: expect.stringContaining("pe-sql: the service it connects to depends on values only known at deployment") });
+    expect(targetWith({ defaultValue: true }).targets).toBe(1);
+  });
+
   it("refuses to export an endpoint whose service is not in the diagram", () => {
     const result = parseArmTemplate(template([server, endpoint]));
     if (!result.ok) throw new Error(result.reason);
@@ -86,6 +134,16 @@ describe("importing a Private Endpoint to Azure SQL", () => {
 });
 
 describe("imported names", () => {
+  it.each([["a-b", true], ["abc", true], ["a--b", false], ["ab", false], ["kv-".padEnd(25, "x"), false]])("of a Key Vault count hyphens: %s", (name, exact) => {
+    const result = parseArmTemplate(JSON.stringify({
+      $schema: "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+      contentVersion: "1.0.0.0",
+      resources: [{ type: "Microsoft.KeyVault/vaults", apiVersion: "2023-07-01", name, properties: {} }],
+    }));
+    if (!result.ok) throw new Error(result.reason);
+    expect(result.document.nodes.find((node) => node.type === "keyVault")?.exactName ?? false).toBe(exact);
+  });
+
   it("are kept exactly only when Azure would accept them", () => {
     const result = parseArmTemplate(JSON.stringify({
       $schema: "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",

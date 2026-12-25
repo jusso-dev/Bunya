@@ -76,6 +76,19 @@ function templateReason(ctx: GeneratorContext, noPrivateCreate: ReadonlySet<Serv
   return null;
 }
 
+// Prints its argument as a JSON string.
+const BASH_JSON_STRING = [
+  "json() {",
+  "  local s=$1",
+  String.raw`  s=${"$"}{s//\\/\\\\}`,
+  String.raw`  s=${"$"}{s//\"/\\\"}`,
+  String.raw`  s=${"$"}{s//$'\r'/\\r}`,
+  String.raw`  s=${"$"}{s//$'\n'/\\n}`,
+  String.raw`  s=${"$"}{s//$'\t'/\\t}`,
+  `  printf '"%s"' "$s"`,
+  "}",
+];
+
 export function templateDeployment(
   ctx: GeneratorContext,
   shell: "bash" | "powershell",
@@ -90,6 +103,13 @@ export function templateDeployment(
   if (!arm.ok) return arm;
   const { hasSql, hasVmss: hasVm, hasGatewayCertificate: hasCert } = ctx;
   const group = document.nodes.find((node) => node.type === "resourceGroup")?.resourceName ?? document.metadata.resourceGroupName;
+  // Each secure template parameter and the variable that supplies it.
+  const secrets = [
+    ...(hasSql ? [["sqlAdminPassword", "SQL_ADMIN_PASSWORD"]] : []),
+    ...(hasVm ? [["vmSshPublicKey", "VM_SSH_PUBLIC_KEY"]] : []),
+    ...(hasCert ? [["appGatewayCertificate", "APP_GATEWAY_CERTIFICATE"], ["appGatewayCertificatePassword", "APP_GATEWAY_CERTIFICATE_PASSWORD"]] : []),
+  ];
+  const deploy = `az deployment group create --resource-group '${group}' --template-file "$SCRIPT_DIR/azuredeploy.json" --parameters "@$SCRIPT_DIR/azuredeploy.parameters.json"`;
   const bash = [
     "#!/usr/bin/env bash", "set -euo pipefail",
     `# ${reason}`,
@@ -103,7 +123,14 @@ export function templateDeployment(
           ': "${APP_GATEWAY_CERTIFICATE_PASSWORD:?Set APP_GATEWAY_CERTIFICATE_PASSWORD to the PFX password}"',
         ]
       : []),
-    `az deployment group create --resource-group '${group}' --template-file "$SCRIPT_DIR/azuredeploy.json" --parameters "@$SCRIPT_DIR/azuredeploy.parameters.json"${hasSql ? ' --parameters sqlAdminPassword="$SQL_ADMIN_PASSWORD"' : ""}${hasVm ? ' --parameters vmSshPublicKey="$VM_SSH_PUBLIC_KEY"' : ""}${hasCert ? ' --parameters appGatewayCertificate="$APP_GATEWAY_CERTIFICATE" appGatewayCertificatePassword="$APP_GATEWAY_CERTIFICATE_PASSWORD"' : ""}`,
+    ...(secrets.length > 0
+      ? [
+          "# The secrets go to az as JSON on stdin, so they never show in the process list.",
+          ...BASH_JSON_STRING,
+          `printf '{${secrets.map(([name]) => `"${name}":{"value":%s}`).join(",")}}' ${secrets.map(([, variable]) => `"$(json "$${variable}")"`).join(" ")} |`,
+          `  ${deploy} --parameters @-`,
+        ]
+      : [deploy]),
     "",
   ].join("\n");
   const parameters = [

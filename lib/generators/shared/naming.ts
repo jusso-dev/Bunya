@@ -2,7 +2,7 @@ import type { ServiceType } from "@/lib/graph/schema";
 import { SUFFIXED_NAME_TYPES, registryName } from "@/lib/catalogue/azure";
 import { getServiceDefinition } from "@/lib/catalogue/services";
 
-function shortHash(input: string, length = 6): string {
+export function shortHash(input: string, length = 6): string {
   let h = 5381;
   for (let i = 0; i < input.length; i++) h = ((h << 5) + h + input.charCodeAt(i)) >>> 0;
   return h.toString(36).padStart(length, "0").slice(0, length);

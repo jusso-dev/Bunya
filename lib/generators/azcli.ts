@@ -100,7 +100,8 @@ function emit(node: GraphNode, ctx: GeneratorContext): string[] {
     case "sqlDatabase":
       return [
         `# SQL Database ${name}`,
-        `az sql server create ${COMMON} --name "${sqlServerName(ctx, node)}" --location "${region}" --admin-user "${String(node.properties.adminLogin)}" --admin-password "$SQL_ADMIN_PASSWORD" --minimal-tls-version 1.2 --enable-public-network false >/dev/null`,
+        // Through stdin, so the password never shows in the process list.
+        `printf '%s' "$SQL_ADMIN_PASSWORD" | az sql server create ${COMMON} --name "${sqlServerName(ctx, node)}" --location "${region}" --admin-user "${String(node.properties.adminLogin)}" --admin-password @- --minimal-tls-version 1.2 --enable-public-network false >/dev/null`,
         `az sql db create ${COMMON} --server "${sqlServerName(ctx, node)}" --name "${name}" --service-objective "${String(node.properties.sku)}" >/dev/null`,
       ];
     case "cosmosDb":

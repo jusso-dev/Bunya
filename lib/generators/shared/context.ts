@@ -5,6 +5,7 @@
 // rejects subnets without a VNet and scale sets without a subnet. Exporters
 // rely on these instead of inventing placeholder names.
 import type { EdgeKind, GraphDocument, GraphEdge, GraphNode } from "@/lib/graph/schema";
+import { SUFFIXED_NAME_TYPES } from "@/lib/catalogue/azure";
 import { subnetVirtualNetwork } from "@/lib/graph/topology";
 import { topologicalSort } from "@/lib/graph/ordering";
 import { azureResourceName, terraformIdentifier } from "./naming";
@@ -38,8 +39,13 @@ export function buildGeneratorContext(source: GraphDocument): GeneratorContext {
   const resourceNames = new Map<string, string>();
   const identifiers = new Map<string, string>();
   const seenIdents = new Set<string>();
+  const seenNames = new Set<string>();
   for (const node of document.nodes) {
-    resourceNames.set(node.id, node.exactName ? node.resourceName : azureResourceName(node.type, node.resourceName, seed));
+    let name = node.exactName ? node.resourceName : azureResourceName(node.type, node.resourceName, seed);
+    // Shortening can give two long names the same result; a new seed changes the suffix.
+    for (let i = 2; !node.exactName && SUFFIXED_NAME_TYPES.has(node.type) && seenNames.has(name); i++) name = azureResourceName(node.type, node.resourceName, `${seed}:${i}`);
+    seenNames.add(name);
+    resourceNames.set(node.id, name);
     let ident = terraformIdentifier(node.resourceName);
     let suffix = 1;
     while (seenIdents.has(ident)) ident = `${terraformIdentifier(node.resourceName)}_${suffix++}`;

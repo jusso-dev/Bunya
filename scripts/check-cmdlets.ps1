@@ -43,8 +43,14 @@ foreach ($file in $scripts) {
         if (-not $command) { Add-Problem "$name does not exist" $case; continue }
 
         $given = [ordered]@{}
-        foreach ($element in $call.CommandElements) {
-            if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $given[$element.ParameterName] = '' }
+        $elements = @($call.CommandElements)
+        for ($i = 0; $i -lt $elements.Count; $i++) {
+            $element = $elements[$i]
+            if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
+                # The value is attached (-Name:value) or the next element.
+                $value = if ($element.Argument) { $element.Argument } elseif ($i + 1 -lt $elements.Count) { $elements[$i + 1] }
+                $given[$element.ParameterName] = if ($value -is [System.Management.Automation.Language.StringConstantExpressionAst]) { "'$($value.Value)'" } else { '' }
+            }
             if ($element -is [System.Management.Automation.Language.VariableExpressionAst] -and $element.Splatted) {
                 foreach ($pair in $splats[$element.VariablePath.UserPath].KeyValuePairs) { $given[$pair.Item1.Value] = $pair.Item2.Extent.Text }
             }

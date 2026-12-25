@@ -10,6 +10,7 @@
 import { gatewayBackends } from "@/lib/graph/topology";
 import type { GraphNode } from "@/lib/graph/schema";
 import { subnetOf, type GeneratorContext } from "./context";
+import { shortHash } from "./naming";
 import type { Expr, Props, Value } from "./site-resource";
 
 export const PUBLIC_IP_TYPE = "Microsoft.Network/publicIPAddresses";
@@ -47,9 +48,14 @@ export type Gateway = {
   wafPolicyName: string;
 };
 
-// Companion names keep the gateway's name within Azure's 80 characters.
+// A name past Azure's 80 characters ends in a hash of the whole one, so two
+// long gateway names never share a companion.
 function companionName(prefix: string, name: string): string {
-  return `${prefix}-${name}`.slice(0, 80).replace(/[^A-Za-z0-9_]+$/, "");
+  const full = `${prefix}-${name}`;
+  if (full.length <= 80) return full;
+  // Seven digits hold the whole hash; fewer lose its last bits.
+  const hash = shortHash(full, 7);
+  return `${full.slice(0, 80 - hash.length - 1)}-${hash}`;
 }
 
 export function gatewayOf(ctx: GeneratorContext, node: GraphNode): Gateway {

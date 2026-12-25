@@ -1,5 +1,9 @@
 // Regressions for exports that looked complete but could not be deployed, found
 // by running the generated code through the real toolchains (pnpm iac:verify).
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { getServiceDefinition } from "@/lib/catalogue/services";
 import type { GraphDocument, GraphEdge, GraphNode, ServiceType } from "@/lib/graph/schema";
@@ -93,7 +97,48 @@ describe("Application Gateway", () => {
     expect(endpoint.properties.subnet.id).toContain("snet-pe-t");
   });
 
+  // Publishing an app takes a network edge; a dependency only orders the deployment.
+  it("does not route traffic to an app it only depends on", () => {
+    const [gateway] = armOf({ ...document, edges: document.edges.map((edge) => ({ ...edge, kind: "depends_on" as const })) }, "Microsoft.Network/applicationGateways");
+    expect(gateway.properties.backendAddressPools[0].properties.backendAddresses).toEqual([]);
+    expect(gateway.dependsOn).toContainEqual(expect.stringContaining("Microsoft.Web/sites"));
+  });
+
+  it("gives gateways with long names companions of their own", () => {
+    const long = "agw-".padEnd(79, "x");
+    const template = arm(graph([node("vnet-t", "virtualNetwork"), node(`${long}a`, "applicationGateway"), node(`${long}b`, "applicationGateway")]));
+    for (const type of ["publicIPAddresses", "ApplicationGatewayWebApplicationFirewallPolicies"]) {
+      const names: string[] = template.resources.filter((resource: Json) => resource.type === `Microsoft.Network/${type}`).map((resource: Json) => resource.name);
+      expect(new Set(names).size).toBe(2);
+      for (const name of names) expect(name).toMatch(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,78}[A-Za-z0-9_]$/);
+    }
+  });
+
+  describe("implicit subnets", () => {
+    const subnetsOf = (document: GraphDocument) =>
+      Object.fromEntries(armOf(document, "Microsoft.Network/virtualNetworks/subnets").map((subnet) => [subnet.name, subnet.properties.addressPrefix]));
+    const crowd = (vnet: Record<string, unknown>, extra: GraphNode[] = []) =>
+      graph([node("vnet-t", "virtualNetwork", vnet), ...extra, node("agw-t", "applicationGateway"), node("kv-t", "keyVault"), node("pe-t", "privateEndpoint", { groupId: "vault" })], [{ source: "pe-t", target: "kv-t", kind: "network" }]);
+
+    it("split a VNet that only just holds an endpoint and a gateway", () => {
+      expect(subnetsOf(crowd({ addressSpace: "10.1.0.0/24" }))).toEqual({ "vnet-t/snet-pe-t": "10.1.0.0/25", "vnet-t/snet-agw-t": "10.1.0.128/25" });
+    });
+
+    it("use a VNet's further address ranges once the first is full", () => {
+      const full = node("snet-full", "subnet", { addressPrefix: "10.1.0.0/24", delegations: ["Microsoft.Web/serverFarms"] }, "vnet-t");
+      expect(subnetsOf(crowd({ addressSpace: "10.1.0.0/24", additionalAddressSpaces: ["10.2.0.0/23"] }, [full]))).toMatchObject({ "vnet-t/snet-pe-t": "10.2.0.0/24", "vnet-t/snet-agw-t": "10.2.1.0/24" });
+    });
+
+    it("take a name no other subnet has", () => {
+      const names = armOf(crowd({}, [node("snet-agw-t", "subnet", {}, "vnet-t")]), "Microsoft.Network/virtualNetworks/subnets").map((subnet) => subnet.name);
+      expect(names.sort()).toEqual(["vnet-t/snet-agw-t", "vnet-t/snet-agw-t-2"]);
+    });
+  });
+
   it("is refused when Azure could not run it or Bunya cannot route it", () => {
+    const sharing = graph(
+      [node("vnet-t", "virtualNetwork", { addressSpace: "10.1.0.0/27" }), node("agw-a", "applicationGateway", { capacity: 20 }), node("agw-b", "applicationGateway", { capacity: 20 })],
+    );
     const withVmss = graph(
       [node("vnet-t", "virtualNetwork"), node("snet-t", "subnet", {}, "vnet-t"), node("agw-t", "applicationGateway"), node("vmss-t", "virtualMachineScaleSet")],
       [{ source: "agw-t", target: "snet-t", kind: "network" }, { source: "vmss-t", target: "snet-t", kind: "network" }],
@@ -109,6 +154,7 @@ describe("Application Gateway", () => {
     for (const generate of Object.values(deployments)) {
       expect(reasonOf(generate(withVmss))).toContain("needs a subnet of its own");
       expect(reasonOf(generate(small))).toContain("is too small");
+      expect(reasonOf(generate(sharing))).toContain("is too small for the 40 instances");
       expect(reasonOf(generate(twoApps))).toContain("forwards to 2 apps");
     }
   });
@@ -179,6 +225,48 @@ describe("diagnostic settings", () => {
   });
 });
 
+describe("resource names", () => {
+  it("stay distinct for long storage names that differ only at the end", () => {
+    const names = armOf(graph([node("stproductionlogsarchivea", "storageAccount"), node("stproductionlogsarchiveb", "storageAccount")]), "Microsoft.Storage/storageAccounts").map((account) => account.name);
+    expect(new Set(names).size).toBe(2);
+    for (const name of names) expect(name).toMatch(/^[a-z0-9]{3,24}$/);
+  });
+
+  const twin = (type: ServiceType, resourceName: string, parentId = "rg") => ({ ...node(`${type}-${resourceName}-${parentId}`, type, {}, parentId), resourceName });
+
+  it.each([
+    ["two vaults", [twin("keyVault", "kv-t"), { ...twin("keyVault", "kv-t"), id: "other" }]],
+    ["a web app and a function app", [twin("appService", "app-t"), twin("functionApp", "APP-t")]],
+    ["two registries once their hyphens go", [twin("containerRegistry", "acr-t"), twin("containerRegistry", "acrt")]],
+    ["two subnets of one network", [node("vnet-t", "virtualNetwork"), node("snet-t", "subnet", {}, "vnet-t"), { ...node("snet-t", "subnet", { addressPrefix: "10.0.2.0/24" }, "vnet-t"), id: "other" }]],
+  ])("are refused when Azure would see %s as one resource", (_, nodes) => {
+    for (const generate of Object.values(deployments)) expect(reasonOf(generate(graph(nodes)))).toContain("would be the same resource in Azure");
+  });
+
+  it("may repeat in separate networks and resource groups", () => {
+    const document = graph([
+      { ...node("rg-b", "resourceGroup", {}, null) },
+      node("vnet-a", "virtualNetwork"), node("vnet-b", "virtualNetwork", { addressSpace: "10.1.0.0/16" }),
+      twin("subnet", "snet-t", "vnet-a"), { ...twin("subnet", "snet-t", "vnet-b"), properties: { ...getServiceDefinition("subnet").defaultProperties, addressPrefix: "10.1.1.0/24" } },
+      twin("logAnalytics", "log-t"), twin("logAnalytics", "log-t", "rg-b"),
+    ]);
+    expect(reasonOf(generateTerraform(document))).toBe("");
+  });
+});
+
+describe("storage diagnostics sent to two workspaces", () => {
+  const document = graph(
+    [node("log-a", "logAnalytics"), node("log-b", "logAnalytics"), node("stt", "storageAccount")],
+    [{ source: "stt", target: "log-a", kind: "diagnostic" }, { source: "stt", target: "log-b", kind: "diagnostic" }],
+  );
+
+  it("declare the blob service once in Bicep and keep both settings", () => {
+    const bicep = text(generateBicep(document), "main.bicep");
+    expect(bicep.match(/' existing = \{/g)).toHaveLength(1);
+    expect(bicep.match(/scope: \w+_blobServices$/gm)).toHaveLength(2);
+  });
+});
+
 describe("monitor alerts", () => {
   const document = graph([node("kv-t", "keyVault"), node("alert-t", "monitorAlert")]);
 
@@ -228,6 +316,36 @@ describe("shell scripts", () => {
   ])("deploy the ARM template rather than drop %s", (_, document) => {
     expect(text(generateAzCli(document), "deploy.sh")).toContain("az deployment group create");
     expect(text(generatePowerShell(document), "Deploy-Infrastructure.ps1")).toContain("New-AzResourceGroupDeployment");
+  });
+
+  // Runs the script with a stand-in for az that records its arguments and stdin.
+  function runBash(document: GraphDocument, env: Record<string, string>): { args: string; stdin: string } {
+    const dir = mkdtempSync(path.join(tmpdir(), "bunya-sh-"));
+    try {
+      for (const file of ["args", "stdin"]) writeFileSync(path.join(dir, file), "");
+      writeFileSync(path.join(dir, "deploy.sh"), text(generateAzCli(document), "deploy.sh"));
+      writeFileSync(path.join(dir, "az"), `#!/usr/bin/env bash\nprintf '%s\\n' "$@" >>"${dir}/args"\nfor arg in "$@"; do if [ "$arg" = "@-" ]; then cat >>"${dir}/stdin"; fi; done\n`, { mode: 0o755 });
+      execFileSync("bash", [path.join(dir, "deploy.sh")], { env: { ...process.env, ...env, PATH: `${dir}${path.delimiter}${process.env.PATH}` }, stdio: "pipe" });
+      return { args: readFileSync(path.join(dir, "args"), "utf8"), stdin: readFileSync(path.join(dir, "stdin"), "utf8") };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const secret = `p"a\\s's // /* x */ $HOME \`id\` & é % @=`;
+
+  it("hand the template its secrets on stdin, never as arguments", () => {
+    const document = graph([node("agw-t", "applicationGateway"), node("vnet-t", "virtualNetwork"), node("db-t", "sqlDatabase")]);
+    const { args, stdin } = runBash(document, { SQL_ADMIN_PASSWORD: secret, APP_GATEWAY_CERTIFICATE: "MIIK//+a\r\nb==\n", APP_GATEWAY_CERTIFICATE_PASSWORD: "tab\there" });
+    expect(JSON.parse(stdin)).toEqual({ sqlAdminPassword: { value: secret }, appGatewayCertificate: { value: "MIIK//+a\r\nb==\n" }, appGatewayCertificatePassword: { value: "tab\there" } });
+    expect(args).toContain("@-");
+    for (const value of ["p\"a", "MIIK", "there"]) expect(args).not.toContain(value);
+  });
+
+  it("hand SQL its password on stdin, never as an argument", () => {
+    const { args, stdin } = runBash(graph([node("db-t", "sqlDatabase")]), { SQL_ADMIN_PASSWORD: secret });
+    expect(stdin).toBe(secret);
+    expect(args).toMatch(/--admin-password\n@-\n/);
+    expect(args).not.toContain("p\"a");
   });
 
   it("pass the SSH key as the secure string the template declares", () => {
