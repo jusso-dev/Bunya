@@ -30,7 +30,7 @@ export const RULE_BUNDLES: RuleBundle[] = [
   {
     slug: "checkov-azure",
     label: "Checkov",
-    pin: { version: CHECKOV_VERSION, reviewedAt: "2026-12-17", watch: { kind: "github-release", repo: "bridgecrewio/checkov" } },
+    pin: { version: CHECKOV_VERSION, reviewedAt: "2026-12-25", watch: { kind: "github-release", repo: "bridgecrewio/checkov" } },
     rules: CHECKOV_RULES,
   },
   {

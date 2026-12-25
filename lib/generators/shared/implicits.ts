@@ -1,6 +1,6 @@
 import type { EdgeKind, GraphDocument, GraphEdge, GraphNode, ServiceType } from "@/lib/graph/schema";
 import { getServiceDefinition, storagePublicNetwork } from "@/lib/catalogue/services";
-import { freeSubnetPrefix, isSite, subnetVirtualNetwork } from "@/lib/graph/topology";
+import { addressSpaces, freeSubnetPrefix, isSite, subnetVirtualNetwork } from "@/lib/graph/topology";
 import { planFamily } from "@/lib/catalogue/app-service-plans";
 
 export type ExpandedGraph = {
@@ -10,8 +10,8 @@ export type ExpandedGraph = {
 
 // Adds the resources Azure requires but the diagram may leave out: a resource
 // group, a plan for each site, storage for each Function App, a subnet for
-// each Private Endpoint and a workspace for each Application Insights
-// component. Existing resources are reused where that keeps hosting the same.
+// each Private Endpoint, a dedicated subnet for each Application Gateway and a
+// workspace for each Application Insights component. Existing resources are reused where that keeps hosting the same.
 export function expandImplicits(document: GraphDocument): ExpandedGraph {
   const nodes = [...document.nodes];
   const edges = [...document.edges];
@@ -26,8 +26,12 @@ export function expandImplicits(document: GraphDocument): ExpandedGraph {
     reservedIds.add(id);
     return id;
   };
-  const addNode = (type: ServiceType, resourceName: string, position: { x: number; y: number }, properties: Record<string, unknown> = {}): GraphNode => {
+  const addNode = (type: ServiceType, baseName: string, position: { x: number; y: number }, properties: Record<string, unknown> = {}): GraphNode => {
     const def = getServiceDefinition(type);
+    // Two resources of a type with one name are the same resource to Azure.
+    const taken = new Set(nodes.filter((node) => node.type === type).map((node) => node.resourceName.toLowerCase()));
+    let resourceName = baseName;
+    for (let i = 2; taken.has(resourceName.toLowerCase()); i++) resourceName = `${baseName}-${i}`;
     const node: GraphNode = {
       id: newId(resourceName, type),
       type,
@@ -74,27 +78,55 @@ export function expandImplicits(document: GraphDocument): ExpandedGraph {
   }
 
   // A Private Endpoint cannot share a subnet delegated to a service (for
-  // example App Service VNet integration), so never place one there.
+  // example App Service VNet integration) or one that holds an Application
+  // Gateway, so never place one there.
   const usableForEndpoints = (candidate: GraphNode) =>
     !(Array.isArray(candidate.properties.delegations) && candidate.properties.delegations.length > 0) &&
-    !edges.some((edge) => edge.target === candidate.id && edge.kind === "network" && isSite(nodes.find((node) => node.id === edge.source)));
+    !edges.some((edge) => {
+      if (edge.target !== candidate.id || edge.kind !== "network") return false;
+      const source = nodes.find((node) => node.id === edge.source);
+      return isSite(source) || source?.type === "applicationGateway";
+    });
+  // The default prefix may fall outside an existing VNet's address space or
+  // collide with subnets already in it.
+  // `another` leaves room for one more subnet of the same size.
+  const addSubnet = (parent: GraphNode, resourceName: string, position: { x: number; y: number }, another = false): GraphNode => {
+    const draft: GraphDocument = { ...document, nodes, edges };
+    const used = nodes
+      .filter((candidate) => candidate.type === "subnet" && subnetVirtualNetwork(draft, candidate)?.id === parent.id)
+      .map((candidate) => candidate.properties.addressPrefix);
+    // Prefer a /24, and settle for less in a small or crowded VNet.
+    const free = (bits: number, taken: unknown[]) => addressSpaces(parent).map((space) => freeSubnetPrefix(space, taken, bits)).find((value) => value !== null);
+    const prefix = [24, 25, 26, 27]
+      .map((bits) => {
+        const first = free(bits, used);
+        return first && another && !free(bits, [...used, first]) ? undefined : first;
+      })
+      .find((value) => value !== undefined);
+    const added = addNode("subnet", resourceName, position, prefix ? { addressPrefix: prefix } : {});
+    addEdge(added.id, parent.id, "depends_on");
+    return added;
+  };
+  const needsGatewaySubnet = nodes.some((node) => node.type === "applicationGateway" && !hasOutgoing(node.id, "subnet", "network"));
   let subnet = nodes.find((node) => node.type === "subnet" && usableForEndpoints(node));
   let vnet = nodes.find((node) => node.type === "virtualNetwork");
   for (const pe of nodes.filter((node) => node.type === "privateEndpoint")) {
     if (hasOutgoing(pe.id, "subnet", "network")) continue;
     if (!subnet) {
       vnet ??= addNode("virtualNetwork", `vnet-${slug}`, { x: pe.position.x - 240, y: pe.position.y - 80 });
-      // The default prefix may fall outside an existing VNet's address space
-      // or collide with subnets already in it.
-      const draftDoc: GraphDocument = { ...document, nodes, edges };
-      const usedPrefixes = nodes
-        .filter((candidate) => candidate.type === "subnet" && subnetVirtualNetwork(draftDoc, candidate)?.id === vnet!.id)
-        .map((candidate) => candidate.properties.addressPrefix);
-      const prefix = freeSubnetPrefix(vnet.properties.addressSpace, usedPrefixes);
-      subnet = addNode("subnet", `snet-pe-${slug}`, { x: pe.position.x - 240, y: pe.position.y + 40 }, prefix ? { addressPrefix: prefix } : {});
-      addEdge(subnet.id, vnet.id, "depends_on");
+      subnet = addSubnet(vnet, `snet-pe-${slug}`, { x: pe.position.x - 240, y: pe.position.y + 40 }, needsGatewaySubnet);
     }
     addEdge(pe.id, subnet.id, "network");
+  }
+
+  // Gateways may share a subnet with each other but with nothing else, so
+  // those drawn without one get a new subnet, never an existing one.
+  let gatewaySubnet: GraphNode | undefined;
+  for (const gateway of nodes.filter((node) => node.type === "applicationGateway")) {
+    if (hasOutgoing(gateway.id, "subnet", "network")) continue;
+    vnet ??= addNode("virtualNetwork", `vnet-${slug}`, { x: gateway.position.x - 240, y: gateway.position.y - 80 });
+    gatewaySubnet ??= addSubnet(vnet, `snet-agw-${slug}`, { x: gateway.position.x - 240, y: gateway.position.y + 40 });
+    addEdge(gateway.id, gatewaySubnet.id, "network");
   }
 
   let workspace = nodes.find((node) => node.type === "logAnalytics");

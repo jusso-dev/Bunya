@@ -6,6 +6,61 @@ project follows [Conventional Commits](https://www.conventionalcommits.org/).
 
 ## [Unreleased]
 
+### Exports checked with the real toolchains
+
+Generated code is now run through `terraform validate`, `bicep build`, `bash -n`
+and the Az PowerShell modules in CI (`pnpm iac:verify`). The first run found
+exports that looked complete but could not be deployed:
+
+- **Application Gateway** was an empty shell in every format. It now exports with
+  its public IP, a WAF policy in Prevention mode, a dedicated subnet, a health
+  probe, the app joined by a network edge as backend, and an HTTPS listener
+  (certificate supplied at deployment) with an HTTP redirect.
+- **Diagnostic settings** asked for logs on storage accounts and scale sets,
+  which have none, and failed the deployment. Storage logs now attach to the
+  blob service, and scale sets send metrics.
+- **Monitor alerts** were written with empty or invented criteria, which failed
+  the deployment. Each format now names the alert as not exported.
+- **PowerShell** used Action Group cmdlets that no longer exist, omitted Front
+  Door's location, passed the SSH key as plain text to a secure parameter,
+  skipped the web app's runtime stack, and failed under `-WhatIf`.
+- **az CLI and PowerShell** scripts silently dropped role grants, diagnostic
+  settings, tags, blob containers, subnet delegations and other settings. They
+  now apply them, or deploy the included ARM template and say why.
+- **Runtime versions** are written the way each host expects (`JAVA|17-java17`,
+  `NODE|22-lts` for web apps, `22` for functions). A version left over from
+  another runtime, such as Python "22-lts", is refused with a suggestion, and
+  choosing a runtime in the inspector sets a matching version.
+- Free Log Analytics workspaces and legacy BlobStorage accounts, which Azure no
+  longer creates, are refused. Storage exports a TLS 1.2 minimum. Container
+  Registry names drop characters Azure does not allow. Terraform uses the
+  storage `public_network_access` attribute (AzureRM 5.5 or later).
+- Two resources Azure would treat as one (same type and name) are refused, and
+  long storage and Key Vault names that differ only at the end stay distinct.
+- Implicit subnets use every address range of the VNet, share a small one, and
+  take a name no other subnet has.
+- The az CLI scripts pass passwords and certificates to `az` on stdin instead of
+  as arguments, which other processes can read.
+
+### ARM import
+
+- Lists of prefixes and ports are read in full. Only the first entry was kept,
+  so a rule open to the internet through a later entry was not reported.
+- `TCP` and other spellings no longer become "any protocol", rules declared as
+  child resources are read, and a rule Bunya cannot represent is left out with a
+  note instead of being widened. The NSG lists such rules in `omittedRules`,
+  which keeps deployment exports blocked.
+- A Private Endpoint to an Azure SQL server connects to that server's database.
+  An endpoint with no service in the diagram is no longer exported with an empty
+  target.
+- A storage account or Key Vault keeps its imported name only when Azure would
+  accept it, not when it is an unresolved parameter.
+
+### Development
+
+- pnpm is pinned once, in `package.json`, so a newer global pnpm no longer fails
+  on install.
+
 ### Robustness audit: imports, inputs, toasts and saved work
 
 - A single invalid value (a 300-character name, a negative plan capacity) no

@@ -181,11 +181,11 @@ the user can promote them to explicit nodes.
 
 | Target | Files emitted | Idiom |
 | --- | --- | --- |
-| Terraform | `versions.tf`, `main.tf`, `variables.tf`, `outputs.tf` | AzureRM 4.x. Per-resource module-friendly layout. Role assignments for identity edges. Diagnostic settings per `diagnostic` edge. Parent-aware `resource_group_name`. Includes AKS, VMSS, Private DNS Zone, Action Group and alert scaffolding. |
-| Bicep | `main.bicep`, `main.parameters.json` | `targetScope = 'resourceGroup'`. `@allowed` decorators on enum properties. `@secure()` only when SQL is in the graph. Includes explicit service resources and comments where workload-specific alert/RBAC criteria need review. |
-| ARM JSON | `azuredeploy.json`, `azuredeploy.parameters.json` | Verbose but valid. Dependency graph derived from edges, not hand-rolled. Emits Private DNS zones, VNet links, Private Endpoint DNS zone groups, generalized role assignments, alerts and action groups. |
-| az CLI | `deploy.sh` | `set -euo pipefail`. `--only-show-errors`. Login check. `SQL_ADMIN_PASSWORD` guard only emitted when SQL is present. Emits deployable commands where CLI supports the resource cleanly and review comments for complex alert/RBAC cases. |
-| PowerShell | `Deploy-Infrastructure.ps1` | `[CmdletBinding(SupportsShouldProcess)]`. Splatting. `Set-StrictMode -Version Latest`. No `Write-Host`. Emits deployable Az cmdlets where practical and explicit review comments for complex alert/RBAC cases. |
+| Terraform | `versions.tf`, `main.tf`, `variables.tf`, `outputs.tf` | AzureRM 5.x. Per-resource module-friendly layout. Role assignments for identity edges. Diagnostic settings per `diagnostic` edge. Parent-aware `resource_group_name`. Includes AKS, VMSS, Private DNS Zone, Action Group and a complete Application Gateway. |
+| Bicep | `main.bicep`, `main.parameters.json` | `targetScope = 'resourceGroup'`. `@allowed` decorators on enum properties. `@secure()` only when the graph needs a secret (SQL, scale sets, an HTTPS gateway). Comments name anything not exported. |
+| ARM JSON | `azuredeploy.json`, `azuredeploy.parameters.json` | Verbose but valid. Dependency graph derived from edges, not hand-rolled. Emits Private DNS zones, VNet links, Private Endpoint DNS zone groups, generalized role assignments and action groups. |
+| az CLI | `deploy.sh` | `set -euo pipefail`. `--only-show-errors`. Login check. `SQL_ADMIN_PASSWORD` guard only emitted when SQL is present. Secrets reach `az` on stdin, never as arguments. Creates resources, role grants and diagnostic settings directly when the CLI can express every setting in the diagram; otherwise deploys the included ARM template in one step and says why. |
+| PowerShell | `Deploy-Infrastructure.ps1` | `[CmdletBinding(SupportsShouldProcess)]`. Splatting. `Set-StrictMode -Version Latest`. No `Write-Host`. Same choice as the az CLI script: cmdlets when they can express every setting, otherwise the included ARM template. |
 | Mermaid | `architecture.mmd` | `flowchart LR` with per-category classDefs and edge-kind labels. |
 | README | `README.md` | Inlined Mermaid + deployment commands per format. |
 | Azure Policy | `POLICY.md`, `initiative.definitions.json`, `policy.bicep`, `policy-assignment.bicep`, `deploy-policy.sh` | The built-in Azure Policy definitions that check the same settings as the diagram's rules, packaged as one initiative and assigned to the deployed resource group (the script skips groups that do not exist). Audit effects only; allowed locations are the Australian regions the sovereignty rules accept. Subscription-level built-ins (Defender plans, resource-group locations) are listed, not assigned. See [Runtime guardrails](#runtime-guardrails-azure-policy-export). |
@@ -483,6 +483,7 @@ pnpm e2e:pages       # playwright smoke tests against out/ served at /Bunya/ (ru
 pnpm e2e:screenshots # regenerate the README screenshots in project-docs/screenshots (opt-in; rewrites tracked PNGs)
 pnpm build           # next build (Turbopack)
 pnpm build:pages     # static export to out/ with the /Bunya base path (deployed on pushes to main once verification passes)
+pnpm iac:verify      # validate generated code with terraform, bicep, bash and the Az PowerShell modules (skips tools you do not have)
 pnpm rules:verify    # every rule matches RuleSchema, no duplicate ids, >=100 total
 pnpm rules:coverage  # regenerate project-docs/rules/COVERAGE.md + GAPS.md
 pnpm prices:refresh  # fetch Azure Retail Prices API and stage a snapshot diff
@@ -549,6 +550,7 @@ lib/
     graph-rules/                    # Bunya's own BUNYA.* rules
 scripts/
   rules-verify.ts                   # pnpm rules:verify (CI)
+  iac-verify.ts                     # pnpm iac:verify (CI); check-cmdlets.ps1 is its PowerShell part
   serve-pages.mjs                   # serves out/ at /Bunya/ for pnpm e2e:pages (local only)
   generate-coverage.ts              # COVERAGE.md + GAPS.md generator
 mcp/
@@ -601,7 +603,7 @@ Don't:
   service.
 
 Every service type uses its own icon from Microsoft's Azure architecture icon
-pack (currently V24), recorded with a SHA-256 hash in
+pack (currently V25), recorded with a SHA-256 hash in
 `lib/catalogue/icon-manifest.json`. `pnpm icons:sync` and the nightly workflow
 copy icons unmodified from the official pack.
 
@@ -616,9 +618,15 @@ Bunya is honest about scope. The full live list is at
   Data Collection Rule, Recovery Services Vault, Service Bus, Event Grid,
   Event Hubs, Logic Apps, Container Apps, PostgreSQL Flexible Server, Redis and
   Virtual Machines.
-- Monitor Alert Rule generation is intentionally scaffolded: the graph models
-  alert ownership and routing, but metric names, dimensions and thresholds
-  still need workload-specific review.
+- Monitor Alert Rules are drawn but not exported: Bunya models who an alert
+  notifies and what it watches, not its metric and threshold, and Azure rejects
+  a rule without them. Every format names the alerts it leaves out.
+- An Application Gateway is exported with a public IP, a WAF policy (WAF_v2),
+  one backend app and, by default, an HTTPS listener whose certificate you
+  supply at deployment. Host and path rules are not modelled, so a gateway
+  that forwards to several apps is not exported.
+- Front Door and API Management export the service itself. Endpoints, origins,
+  routes and APIs are left for you to add.
 - Explicit Role Assignment nodes are graphable and ARM-exportable when Bunya
   can resolve principal and scope. Some CLI/PowerShell/Terraform/Bicep cases
   emit review comments where a principal ID or exact scope cannot be inferred
@@ -640,8 +648,8 @@ Bunya is honest about scope. The full live list is at
   initiative instead ([#8](https://github.com/jusso-dev/Bunya/issues/8)).
 - AWS support, GCP support - permanently out of scope; the catalogue, rules and
   generators are built on Azure's resource model ([#10](https://github.com/jusso-dev/Bunya/issues/10)).
-- Rule sources are pinned (PSRule v1.42.0, Checkov v3.2.0, Azure Naming Tool
-  v3.4.0) and the Terraform generator targets AzureRM 4.x. The nightly upstream
+- Rule sources are pinned (PSRule v1.47.0, Checkov 3.4.16, Azure Naming Tool
+  v5.0.3) and the Terraform generator targets AzureRM 5.x. The nightly upstream
   report tracks newer releases until rules are re-curated.
 
 ## The bunya pine
@@ -667,6 +675,7 @@ Pull requests welcome. The bar:
 
 - `pnpm typecheck` clean
 - `pnpm test` green (add tests for new generators or rules)
+- `pnpm iac:verify` green for generator changes (CI has every tool; locally it skips the ones you do not have)
 - `pnpm e2e` green; for UI changes also `pnpm build:pages && pnpm e2e:pages` (CI runs both, and Pages deploys only after they pass)
 - New rules must cite a source URL (verify.ts will block PRs that don't)
 - Generator changes get snapshot diffs reviewed
@@ -682,7 +691,8 @@ MIT. See [`LICENSE`](LICENSE).
 - Imports and inflated share links are limited to 1 MiB, 32 nesting levels, 200 nodes and 1,000 edges. Invalid properties, duplicate IDs, dangling references and parent cycles are rejected before replacing the current diagram.
 - Deployment exporters accept plain literal values, not embedded shell/IaC expressions. Unsupported quotes, control characters and expression syntax produce a visible generation error; the editable graph remains available for JSON export.
 - NSG rules and associations are not yet emitted faithfully. Deployment export is blocked when those controls are requested, rather than silently dropping firewall intent. Diagram, README and cost outputs remain available. A complete ZIP requires all outputs to succeed.
-- SQL administrator passwords and SSH public keys have no generated defaults. Supply them securely at deployment time. Private Function App CLI exports and private web/registry PowerShell exports include companion ARM files so public access is disabled during creation, not in a later update. Keep these files together with the script. These companion deployments accept one resource group; multi-group diagrams are rejected to preserve scope.
+- Designs Azure itself no longer accepts are refused with the reason: Free Log Analytics workspaces, legacy BlobStorage accounts, a runtime version that belongs to another runtime, or an Application Gateway sharing its subnet. Storage accounts always export with a TLS 1.2 minimum, the lowest Azure Storage accepts.
+- SQL administrator passwords, SSH public keys and Application Gateway certificates have no generated defaults. Supply them securely at deployment time. Private Function App CLI exports and private web/registry PowerShell exports include companion ARM files so public access is disabled during creation, not in a later update. Keep these files together with the script. These companion deployments accept one resource group; multi-group diagrams are rejected to preserve scope.
 - Validation checks are advisory model checks, not certification or live Azure policy enforcement. Azure Policy import accepts only one recognized resource type AND one scalar violation with audit/deny effect. Unsupported compound and set conditions are rejected.
 - New, import and template replacement can be undone. Browser storage failures show a warning; use Export to retain work when storage is unavailable. Shared URLs contain the complete diagram and should be shared only with intended recipients.
 

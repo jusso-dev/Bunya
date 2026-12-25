@@ -3,8 +3,12 @@ import { GeneratorContext, dnsZoneName, prepareGeneration, resourceGroupOf, sqlS
 import { GeneratorResult } from "./types";
 import { templateDeployment } from "./shell-template";
 import { quote } from "./shared/quote";
-import { ARM_TYPES, tlsVersionToArm } from "@/lib/catalogue/azure";
-import { privateEndpointTarget, sitePlan } from "@/lib/graph/topology";
+import { ALERT_NOT_EXPORTED } from "./shared/alerts";
+import { diagnosticSettings } from "./shared/diagnostics";
+import { roleGrants } from "./shared/roles";
+import { ARM_TYPES, STORAGE_MIN_TLS_ARM } from "@/lib/catalogue/azure";
+import { linuxFxStack } from "@/lib/catalogue/runtimes";
+import { privateEndpointTarget, sitePlan, siteRuntimeVersion } from "@/lib/graph/topology";
 import { storagePublicNetwork } from "@/lib/catalogue/services";
 
 // `az functionapp create` cannot turn public network access off.
@@ -65,12 +69,11 @@ function emit(node: GraphNode, ctx: GeneratorContext): string[] {
       ];
     case "appService": {
       const planName = ctx.name(sitePlan(ctx.document, node)!.id);
-      const runtime = String(node.properties.runtime);
-      const stack = runtime === "dotnet" ? "DOTNETCORE" : runtime.toUpperCase();
-      const version = String(node.properties.runtimeVersion);
+      const { stack, version } = linuxFxStack("appService", String(node.properties.runtime), siteRuntimeVersion(node)!);
       return [
         `# App Service ${name}`,
         `az webapp create ${COMMON} --name "${name}" --plan "${planName}" --runtime "${stack}:${version}" --https-only ${(node.properties.httpsOnly !== false).toString()} --public-network-access ${node.properties.publicNetworkAccess === false ? "Disabled" : "Enabled"} --assign-identity '[system]' >/dev/null`,
+        `az webapp config set ${COMMON} --name "${name}" --always-on ${(node.properties.alwaysOn !== false).toString()} --min-tls-version 1.2 >/dev/null`,
       ];
     }
     case "functionApp": {
@@ -78,10 +81,10 @@ function emit(node: GraphNode, ctx: GeneratorContext): string[] {
       const stName = ctx.name(targetOfType(ctx, node.id, "data", "storageAccount")!.id);
       const runtime = String(node.properties.runtime);
       const worker = runtime === "dotnet" ? "dotnet-isolated" : runtime;
-      const version = String(node.properties.runtimeVersion);
+      const version = siteRuntimeVersion(node)!;
       return [
         `# Function App ${name}`,
-        `az functionapp create ${COMMON} --name "${name}" --plan "${planName}" --storage-account "${stName}" --os-type Linux --runtime "${worker}" --runtime-version "${version}" --functions-version 4 --assign-identity '[system]' >/dev/null`,
+        `az functionapp create ${COMMON} --name "${name}" --plan "${planName}" --storage-account "${stName}" --os-type Linux --runtime "${worker}" --runtime-version "${version}" --functions-version 4 --https-only ${(node.properties.httpsOnly !== false).toString()} --assign-identity '[system]' >/dev/null`,
       ];
     }
     case "staticWebApp":
@@ -89,42 +92,16 @@ function emit(node: GraphNode, ctx: GeneratorContext): string[] {
         `# Static Web App ${name}`,
         `az staticwebapp create ${COMMON} --name "${name}" --location "${region}" --sku "${String(node.properties.sku)}" >/dev/null`,
       ];
-    case "aksCluster": {
-      const subnet = subnetOf(ctx, node);
-      const subnetArg = subnet
-        ? ` --vnet-subnet-id "$(az network vnet subnet show ${COMMON} --name "${ctx.name(subnet.id)}" --vnet-name "${ctx.name(subnetVnet(ctx, subnet).id)}" --query id -o tsv)"`
-        : "";
-      const privateCluster = node.properties.privateCluster === true;
-      const privateArg = privateCluster ? " --enable-private-cluster" : "";
-      const policy = String(node.properties.networkPolicy);
-      const policyArg = policy === "none" ? "" : ` --network-policy "${policy}"`;
-      const rangesArg = !privateCluster && (node.properties.authorizedIpRanges as string[]).length
-        ? ` --api-server-authorized-ip-ranges "${(node.properties.authorizedIpRanges as string[]).join(",")}"`
-        : "";
-      return [
-        `# AKS ${name}`,
-        `az aks create ${COMMON} --name "${name}" --location "${region}" --node-count ${Number(node.properties.nodeCount)} --node-vm-size "${String(node.properties.nodeVmSize)}" --network-plugin "${String(node.properties.networkPlugin)}"${policyArg} --enable-managed-identity${rangesArg}${privateArg}${subnetArg} >/dev/null`,
-      ];
-    }
-    case "virtualMachineScaleSet": {
-      const subnet = subnetOf(ctx, node)!;
-      const subnetName = ctx.name(subnet.id);
-      const vnetName = ctx.name(subnetVnet(ctx, subnet).id);
-      return [
-        `# Virtual Machine Scale Set ${name}`,
-        `: "\${VM_SSH_PUBLIC_KEY:?Set VM_SSH_PUBLIC_KEY before creating VM scale sets}"`,
-        `az vmss create ${COMMON} --name "${name}" --location "${region}" --image "${String(node.properties.imagePublisher)}:${String(node.properties.imageOffer)}:${String(node.properties.imageSku)}:latest" --vm-sku "${String(node.properties.sku)}" --instance-count ${Number(node.properties.capacity)} --admin-username "${String(node.properties.adminUsername)}" --ssh-key-value "$VM_SSH_PUBLIC_KEY" --upgrade-policy-mode "${String(node.properties.upgradeMode)}" --vnet-name "${vnetName}" --subnet "${subnetName}" >/dev/null`,
-      ];
-    }
     case "storageAccount":
       return [
         `# Storage Account ${name}`,
-        `az storage account create ${COMMON} --name "${name}" --location "${region}" --sku "${String(node.properties.sku)}" --kind "${String(node.properties.kind)}" --min-tls-version ${tlsVersionToArm(String(node.properties.minTlsVersion))} --allow-blob-public-access ${(node.properties.allowPublicAccess === true).toString()} --public-network-access ${storagePublicNetwork(node.properties) ? "Enabled" : "Disabled"} >/dev/null`,
+        `az storage account create ${COMMON} --name "${name}" --location "${region}" --sku "${String(node.properties.sku)}" --kind "${String(node.properties.kind)}" --min-tls-version ${STORAGE_MIN_TLS_ARM} --allow-blob-public-access ${(node.properties.allowPublicAccess === true).toString()} --public-network-access ${storagePublicNetwork(node.properties) ? "Enabled" : "Disabled"} >/dev/null`,
       ];
     case "sqlDatabase":
       return [
         `# SQL Database ${name}`,
-        `az sql server create ${COMMON} --name "${sqlServerName(ctx, node)}" --location "${region}" --admin-user "${String(node.properties.adminLogin)}" --admin-password "$SQL_ADMIN_PASSWORD" --minimal-tls-version 1.2 --enable-public-network false >/dev/null`,
+        // Through stdin, so the password never shows in the process list.
+        `printf '%s' "$SQL_ADMIN_PASSWORD" | az sql server create ${COMMON} --name "${sqlServerName(ctx, node)}" --location "${region}" --admin-user "${String(node.properties.adminLogin)}" --admin-password @- --minimal-tls-version 1.2 --enable-public-network false >/dev/null`,
         `az sql db create ${COMMON} --server "${sqlServerName(ctx, node)}" --name "${name}" --service-objective "${String(node.properties.sku)}" >/dev/null`,
       ];
     case "cosmosDb":
@@ -143,6 +120,7 @@ function emit(node: GraphNode, ctx: GeneratorContext): string[] {
       const wsName = ctx.name(targetOfType(ctx, node.id, "depends_on", "logAnalytics")!.id);
       return [
         `# Application Insights ${name}`,
+        `az extension add --only-show-errors --name application-insights --upgrade --yes`,
         `az monitor app-insights component create ${COMMON} --app "${name}" --location "${region}" --kind web --workspace "${wsName}" >/dev/null`,
       ];
     }
@@ -150,12 +128,6 @@ function emit(node: GraphNode, ctx: GeneratorContext): string[] {
       return [
         `# Log Analytics Workspace ${name}`,
         `az monitor log-analytics workspace create ${COMMON} --workspace-name "${name}" --location "${region}" --sku "${String(node.properties.sku)}" --retention-time ${Number(node.properties.retentionDays)} >/dev/null`,
-      ];
-    case "monitorAlert":
-      return [
-        `# Monitor Alert ${name}`,
-        `# Create metric/log alert criteria for '${name}' after confirming the workload-specific signal.`,
-        `echo "Skipping alert rule ${name}: generated ARM/Bicep has the richer alert model." >/dev/null`,
       ];
     case "actionGroup":
       return [
@@ -166,12 +138,6 @@ function emit(node: GraphNode, ctx: GeneratorContext): string[] {
       return [
         `# Front Door (Standard) ${name}`,
         `az afd profile create ${COMMON} --profile-name "${name}" --sku "${String(node.properties.sku)}" >/dev/null`,
-      ];
-    case "applicationGateway":
-      return [
-        `# Application Gateway ${name}`,
-        `# A gateway needs a dedicated subnet, a public IP, listeners and backend pools, which Bunya does not model.`,
-        `echo "Skipping Application Gateway ${name}: create it with its frontend and backend configuration." >&2`,
       ];
     case "apiManagement":
       return [
@@ -188,13 +154,48 @@ function emit(node: GraphNode, ctx: GeneratorContext): string[] {
         `# User-assigned Managed Identity ${name}`,
         `az identity create ${COMMON} --name "${name}" --location "${region}" >/dev/null`,
       ];
+    case "monitorAlert":
+      return [`# Monitor Alert ${name}: ${ALERT_NOT_EXPORTED}`, `echo "Skipping alert ${name}: ${ALERT_NOT_EXPORTED}" >&2`];
+    // Written after every resource, by grantCommands.
     case "roleAssignment":
-      return [
-        `# Role Assignment ${name}`,
-        `# Role assignments require a principalId and scope. Generated ARM/Bicep can infer these from identity edges.`,
-        `echo "Skipping role assignment ${name}: use generated ARM/Bicep for RBAC binding." >/dev/null`,
-      ];
+    // Always deployed through the ARM template (shell-template.ts).
+    case "aksCluster":
+    case "virtualMachineScaleSet":
+    case "applicationGateway":
+      return [];
   }
+}
+
+// Command that prints the resource ID of a deployed node.
+function idCommand(ctx: GeneratorContext, node: GraphNode): string {
+  const common = `--only-show-errors --resource-group "${ctx.name(resourceGroupOf(ctx, node).id)}"`;
+  if (node.type === "sqlDatabase") return `az sql db show ${common} --server "${sqlServerName(ctx, node)}" --name "${ctx.name(node.id)}" --query id -o tsv`;
+  return `az resource show ${common} --resource-type "${ARM_TYPES[node.type]}" --name "${ctx.name(node.id)}" --query id -o tsv`;
+}
+
+// Roles that identity edges grant to an app's own identity. The other grants
+// go through the ARM template (scriptableGrant).
+function grantCommands(ctx: GeneratorContext): string[] {
+  return roleGrants(ctx).flatMap(({ principal, scope, role }) => {
+    const group = principal.type === "functionApp" ? "functionapp" : "webapp";
+    return [
+      `# ${ctx.name(principal.id)}: ${role} on ${ctx.name(scope.id)}`,
+      `principal_id=$(az ${group} identity show --only-show-errors --resource-group "${ctx.name(resourceGroupOf(ctx, principal).id)}" --name "${ctx.name(principal.id)}" --query principalId -o tsv)`,
+      `scope_id=$(${idCommand(ctx, scope)})`,
+      `az role assignment create --only-show-errors --assignee-object-id "$principal_id" --assignee-principal-type ServicePrincipal --role "${role}" --scope "$scope_id" >/dev/null`,
+      ``,
+    ];
+  });
+}
+
+function diagnosticCommands(ctx: GeneratorContext): string[] {
+  return diagnosticSettings(ctx).flatMap(({ source, workspace, logs, storageService }) => [
+    `# Diagnostics from ${ctx.name(source.id)} to ${ctx.name(workspace.id)}`,
+    `source_id=$(${idCommand(ctx, source)})`,
+    `workspace_id=$(${idCommand(ctx, workspace)})`,
+    `az monitor diagnostic-settings create --only-show-errors --name "${source.resourceName}-to-${workspace.resourceName}" --resource "$source_id${storageService ? `/${storageService}/default` : ""}" --workspace "$workspace_id"${logs ? ` --logs '[{"categoryGroup":"allLogs","enabled":true}]'` : ""} --metrics '[{"category":"AllMetrics","enabled":true}]' >/dev/null`,
+    ``,
+  ]);
 }
 
 export function generateAzCli(document: GraphDocument): GeneratorResult {
@@ -225,7 +226,11 @@ export function generateAzCli(document: GraphDocument): GeneratorResult {
     `}`,
     ``,
   );
-  for (const node of ctx.order) lines.push(...emit(node, ctx), "");
+  for (const node of ctx.order) {
+    const commands = emit(node, ctx);
+    if (commands.length > 0) lines.push(...commands, "");
+  }
+  lines.push(...grantCommands(ctx), ...diagnosticCommands(ctx));
   return {
     ok: true,
     files: [{ path: "deploy.sh", language: "bash", content: lines.join("\n") }],

@@ -17,7 +17,10 @@ import { expr, planBody, siteBody, toArm, type Refs } from "./shared/site-resour
 import { contentShareName, deploymentContainerName, siteHosting, type SiteHosting } from "./shared/hosting";
 import { roleGrants, type RoleGrant } from "./shared/roles";
 import { apiVersion } from "./shared/api-versions";
-import { ARM_TYPES, DIAGNOSTIC_SOURCES, tlsVersionToArm } from "@/lib/catalogue/azure";
+import { PUBLIC_IP_BODY, PUBLIC_IP_TYPE, WAF_POLICY_TYPE, gatewayOf, gatewayProperties, gateways, wafPolicyProperties } from "./shared/app-gateway";
+import { ALERT_NOT_EXPORTED, alertsNotExported } from "./shared/alerts";
+import { diagnosticSettings } from "./shared/diagnostics";
+import { ARM_TYPES, STORAGE_MIN_TLS_ARM } from "@/lib/catalogue/azure";
 import { privateEndpointTarget, subnetDelegations } from "@/lib/graph/topology";
 import { storagePublicNetwork } from "@/lib/catalogue/services";
 
@@ -361,11 +364,6 @@ function vmssComputerNamePrefix(name: string): string {
   return cleaned || "vmss";
 }
 
-function alertSeverityNumber(severity: unknown): number {
-  const parsed = Number.parseInt(String(severity ?? "Sev2").replace(/^Sev/i, ""), 10);
-  return Number.isInteger(parsed) && parsed >= 0 && parsed <= 4 ? parsed : 2;
-}
-
 function emitVmss(node: GraphNode, ctx: GeneratorContext): ArmResource {
   const sku = String(node.properties.sku);
   const capacity = Number(node.properties.capacity);
@@ -440,7 +438,6 @@ function emitVmss(node: GraphNode, ctx: GeneratorContext): ArmResource {
 }
 
 function emitStorage(node: GraphNode, ctx: GeneratorContext): ArmResource {
-  const tls = String(node.properties.minTlsVersion);
   const allowPublic = node.properties.allowPublicAccess === true;
   return {
     type: "Microsoft.Storage/storageAccounts",
@@ -450,7 +447,7 @@ function emitStorage(node: GraphNode, ctx: GeneratorContext): ArmResource {
     kind: String(node.properties.kind),
     sku: { name: String(node.properties.sku) },
     properties: {
-      minimumTlsVersion: tlsVersionToArm(tls),
+      minimumTlsVersion: STORAGE_MIN_TLS_ARM,
       allowBlobPublicAccess: allowPublic,
       publicNetworkAccess: storagePublicNetwork(node.properties) ? "Enabled" : "Disabled",
       supportsHttpsTrafficOnly: true,
@@ -575,33 +572,6 @@ function emitActionGroup(node: GraphNode, ctx: GeneratorContext): ArmResource {
   };
 }
 
-function emitMonitorAlert(node: GraphNode, ctx: GeneratorContext): ArmResource {
-  const scopes = targets(ctx, node.id, "diagnostic").filter((target) => target.type !== "actionGroup");
-  const actionGroups = targets(ctx, node.id, "depends_on").filter((target) => target.type === "actionGroup");
-  const scopeIds = scopes.map((scope) => armResourceId(scope, ctx));
-  return {
-    type: "Microsoft.Insights/metricAlerts",
-    apiVersion: apiVersion("Microsoft.Insights/metricAlerts"),
-    name: ctx.name(node.id),
-    location: "global",
-    ...(scopeIds.length > 0 ? { dependsOn: scopeIds } : {}),
-    properties: {
-      description: String(node.properties.condition),
-      severity: alertSeverityNumber(node.properties.severity),
-      enabled: node.properties.enabled !== false,
-      scopes: scopeIds.length > 0 ? scopeIds : ["[resourceGroup().id]"],
-      evaluationFrequency: "PT5M",
-      windowSize: "PT5M",
-      criteria: {
-        "odata.type": "Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria",
-        allOf: [],
-      },
-      actions: actionGroups.map((group) => ({ actionGroupId: armResourceId(group, ctx) })),
-    },
-    tags: ctx.tags(node),
-  };
-}
-
 function emitFrontDoor(node: GraphNode, ctx: GeneratorContext): ArmResource {
   return {
     type: "Microsoft.Cdn/profiles",
@@ -614,24 +584,57 @@ function emitFrontDoor(node: GraphNode, ctx: GeneratorContext): ArmResource {
 }
 
 function emitApplicationGateway(node: GraphNode, ctx: GeneratorContext): ArmResource {
-  const sku = String(node.properties.sku);
+  const gateway = gatewayOf(ctx, node);
+  const type = ARM_TYPES.applicationGateway;
+  const name = ctx.name(node.id);
+  const properties = gatewayProperties(gateway, {
+    subnetId: expr(armIdExpr(gateway.subnet, ctx)),
+    publicIpId: expr(idExpr(PUBLIC_IP_TYPE, gateway.publicIpName)),
+    wafPolicyId: expr(idExpr(WAF_POLICY_TYPE, gateway.wafPolicyName)),
+    part: (collection, part) => expr(idExpr(`${type}/${collection}`, name, part)),
+    backendHostName: gateway.backend ? expr(`${referenceExpr(ARM_TYPES[gateway.backend.type], ctx.name(gateway.backend.id))}.defaultHostName`) : null,
+    certificateData: expr("parameters('appGatewayCertificate')"),
+    certificatePassword: expr("parameters('appGatewayCertificatePassword')"),
+  });
   return {
-    type: "Microsoft.Network/applicationGateways",
-    apiVersion: apiVersion("Microsoft.Network/applicationGateways"),
-    name: ctx.name(node.id),
+    type,
+    apiVersion: apiVersion(type),
+    name,
     location: "[parameters('location')]",
-    properties: {
-      sku: { name: sku, tier: sku, capacity: Number(node.properties.capacity) },
-      gatewayIPConfigurations: [],
-      frontendIPConfigurations: [],
-      frontendPorts: [],
-      backendAddressPools: [],
-      backendHttpSettingsCollection: [],
-      httpListeners: [],
-      requestRoutingRules: [],
-    },
+    dependsOn: [
+      armResourceId(gateway.subnet, ctx),
+      resourceId(PUBLIC_IP_TYPE, gateway.publicIpName),
+      ...(gateway.waf ? [resourceId(WAF_POLICY_TYPE, gateway.wafPolicyName)] : []),
+      ...(gateway.backend ? [armResourceId(gateway.backend, ctx)] : []),
+    ],
+    properties: toArm(properties) as Record<string, unknown>,
     tags: ctx.tags(node),
   };
+}
+
+// The public IP and WAF policy each gateway needs.
+function gatewayCompanions(ctx: GeneratorContext): ArmResource[] {
+  return gateways(ctx).flatMap((gateway) => [
+    {
+      type: PUBLIC_IP_TYPE,
+      apiVersion: apiVersion(PUBLIC_IP_TYPE),
+      name: gateway.publicIpName,
+      location: "[parameters('location')]",
+      sku: { ...PUBLIC_IP_BODY.sku },
+      properties: { ...PUBLIC_IP_BODY.properties },
+      tags: ctx.tags(gateway.node),
+    },
+    ...(gateway.waf
+      ? [{
+          type: WAF_POLICY_TYPE,
+          apiVersion: apiVersion(WAF_POLICY_TYPE),
+          name: gateway.wafPolicyName,
+          location: "[parameters('location')]",
+          properties: toArm(wafPolicyProperties()) as Record<string, unknown>,
+          tags: ctx.tags(gateway.node),
+        }]
+      : []),
+  ]);
 }
 
 function emitApim(node: GraphNode, ctx: GeneratorContext): ArmResource {
@@ -709,33 +712,20 @@ function emitRoleAssignments(ctx: GeneratorContext): ArmResource[] {
 
 // Diagnostic settings are extension resources on the source.
 function emitDiagnosticSettings(ctx: GeneratorContext): ArmResource[] {
-  const seen = new Set<string>();
-  return ctx.edges
-    .filter((edge) => {
-      if (edge.kind !== "diagnostic" || ctx.nodesById.get(edge.target)!.type !== "logAnalytics" || !DIAGNOSTIC_SOURCES.has(ctx.nodesById.get(edge.source)!.type)) {
-        return false;
-      }
-      const key = JSON.stringify([edge.source, edge.target]);
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .map((edge) => {
-      const source = ctx.nodesById.get(edge.source)!;
-      const target = ctx.nodesById.get(edge.target)!;
-      return {
-        type: "Microsoft.Insights/diagnosticSettings",
-        apiVersion: apiVersion("Microsoft.Insights/diagnosticSettings"),
-        scope: armResourceId(source, ctx),
-        name: `[concat('${source.resourceName}-to-${target.resourceName}')]`,
-        properties: {
-          workspaceId: armResourceId(target, ctx),
-          logs: [{ categoryGroup: "allLogs", enabled: true }],
-          metrics: [{ category: "AllMetrics", enabled: true }],
-        },
-        dependsOn: [armResourceId(source, ctx), armResourceId(target, ctx)],
-      };
-    });
+  return diagnosticSettings(ctx).map(({ source, workspace, logs, storageService }) => ({
+    type: "Microsoft.Insights/diagnosticSettings",
+    apiVersion: apiVersion("Microsoft.Insights/diagnosticSettings"),
+    scope: storageService
+      ? resourceId(`${ARM_TYPES.storageAccount}/${storageService}`, ctx.name(source.id), "default")
+      : armResourceId(source, ctx),
+    name: `[concat('${source.resourceName}-to-${workspace.resourceName}')]`,
+    properties: {
+      workspaceId: armResourceId(workspace, ctx),
+      ...(logs ? { logs: [{ categoryGroup: "allLogs", enabled: true }] } : {}),
+      metrics: [{ category: "AllMetrics", enabled: true }],
+    },
+    dependsOn: [armResourceId(source, ctx), armResourceId(workspace, ctx)],
+  }));
 }
 
 const EMITTERS: Partial<Record<ServiceType, (node: GraphNode, ctx: GeneratorContext) => ArmResource>> = {
@@ -756,7 +746,6 @@ const EMITTERS: Partial<Record<ServiceType, (node: GraphNode, ctx: GeneratorCont
   keyVault: emitKeyVault,
   applicationInsights: emitAppInsights,
   logAnalytics: emitLogAnalytics,
-  monitorAlert: emitMonitorAlert,
   actionGroup: emitActionGroup,
   frontDoor: emitFrontDoor,
   applicationGateway: emitApplicationGateway,
@@ -779,7 +768,7 @@ export function generateArm(document: GraphDocument): GeneratorResult {
     if (deps.length > 0) resource.dependsOn = [...(resource.dependsOn ?? []), ...deps];
     resources.push(resource);
   }
-  resources.push(...functionAppStorage(ctx), ...emitRoleAssignments(ctx), ...emitDiagnosticSettings(ctx));
+  resources.push(...functionAppStorage(ctx), ...gatewayCompanions(ctx), ...emitRoleAssignments(ctx), ...emitDiagnosticSettings(ctx));
   const templateParameters: Record<string, unknown> = {
     location: { type: "string", defaultValue: document.metadata.region },
   };
@@ -790,7 +779,12 @@ export function generateArm(document: GraphDocument): GeneratorResult {
     templateParameters.vmAdminUsername = { type: "string", defaultValue: "azureuser" };
     templateParameters.vmSshPublicKey = { type: "securestring" };
   }
+  if (ctx.hasGatewayCertificate) {
+    templateParameters.appGatewayCertificate = { type: "securestring", metadata: { description: "Base64-encoded PFX for the Application Gateway HTTPS listener." } };
+    templateParameters.appGatewayCertificatePassword = { type: "securestring", metadata: { description: "Password of the PFX." } };
+  }
 
+  const alerts = alertsNotExported(ctx);
   const template = {
     $schema:
       "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
@@ -799,6 +793,7 @@ export function generateArm(document: GraphDocument): GeneratorResult {
       _generator: "bunya",
       document: document.metadata.name,
       environment: document.metadata.environment,
+      ...(alerts.length > 0 ? { notExported: alerts.map((name) => `Monitor Alert ${name}: ${ALERT_NOT_EXPORTED}`) } : {}),
     },
     parameters: templateParameters,
     variables: {},

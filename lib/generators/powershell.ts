@@ -4,13 +4,19 @@ import { GeneratorResult } from "./types";
 import { templateDeployment } from "./shell-template";
 import { quote } from "./shared/quote";
 import { storagePublicNetwork } from "@/lib/catalogue/services";
-import { tlsVersionToArm } from "@/lib/catalogue/azure";
+import { ALERT_NOT_EXPORTED } from "./shared/alerts";
+import { diagnosticSettings } from "./shared/diagnostics";
+import { roleGrants } from "./shared/roles";
+import { ARM_TYPES, STORAGE_MIN_TLS_ARM } from "@/lib/catalogue/azure";
 import { powerShellPlanSku } from "@/lib/catalogue/app-service-plans";
-import { sitePlan } from "@/lib/graph/topology";
+import { linuxFxStack } from "@/lib/catalogue/runtimes";
+import { sitePlan, siteRuntimeVersion } from "@/lib/graph/topology";
 
-// New-AzWebApp, New-AzFunctionApp and New-AzContainerRegistry cannot turn
-// public network access off.
-const NO_PRIVATE_CREATE: ReadonlySet<ServiceType> = new Set(["appService", "functionApp", "containerRegistry"]);
+// New-AzWebApp and New-AzContainerRegistry cannot turn public network access off.
+const NO_PRIVATE_CREATE: ReadonlySet<ServiceType> = new Set(["appService", "containerRegistry"]);
+// New-AzFunctionApp cannot require HTTPS, and connecting an endpoint takes the
+// target's ID and a subnet object; the ARM template does both.
+const NO_CREATE: ReadonlySet<ServiceType> = new Set(["functionApp", "privateEndpoint"]);
 
 function header(document: GraphDocument, includeSqlAdmin: boolean): string[] {
   const lines = [
@@ -34,7 +40,8 @@ function header(document: GraphDocument, includeSqlAdmin: boolean): string[] {
     `.NOTES`,
     `    Requires Az.Accounts, Az.Resources, Az.Websites, Az.Storage, Az.KeyVault,`,
     `    Az.Sql, Az.CosmosDB, Az.Network, Az.OperationalInsights, Az.ApplicationInsights,`,
-    `    Az.ApiManagement, Az.ContainerRegistry, Az.ManagedServiceIdentity.`,
+    `    Az.ApiManagement, Az.ContainerRegistry, Az.ManagedServiceIdentity,`,
+    `    Az.Monitor, Az.Cdn, Az.PrivateDns.`,
     `#>`,
   );
   return lines;
@@ -84,12 +91,6 @@ function emitNode(node: GraphNode, ctx: GeneratorContext): string[] {
         `}`,
         `New-AzNetworkSecurityGroup @nsgParams -Force | Out-Null`,
       ];
-    case "privateEndpoint":
-      return [
-        `# Private Endpoint ${name}`,
-        `# Configure with New-AzPrivateEndpoint after upstream resources exist.`,
-        `Write-Information 'Skipping ${name} configure step; see Bunya documentation.' -InformationAction Continue`,
-      ];
     case "privateDnsZone":
       return [
         `# Private DNS Zone ${name}`,
@@ -115,6 +116,7 @@ function emitNode(node: GraphNode, ctx: GeneratorContext): string[] {
     }
     case "appService": {
       const planName = ctx.name(sitePlan(ctx.document, node)!.id);
+      const fx = linuxFxStack("appService", String(node.properties.runtime), siteRuntimeVersion(node)!);
       return [
         `# App Service ${name}`,
         `$appParams = @{`,
@@ -123,30 +125,11 @@ function emitNode(node: GraphNode, ctx: GeneratorContext): string[] {
         `    Location          = $Location`,
         `    AppServicePlan    = '${planName}'`,
         `}`,
-        `New-AzWebApp @appParams | Out-Null`,
-        `Set-AzWebApp -ResourceGroupName $ResourceGroupName -Name '${name}' -HttpsOnly $${node.properties.httpsOnly !== false} -AssignIdentity $true | Out-Null`,
-      ];
-    }
-    case "functionApp": {
-      const planName = ctx.name(sitePlan(ctx.document, node)!.id);
-      const stName = ctx.name(targetOfType(ctx, node.id, "data", "storageAccount")!.id);
-      const runtime = String(node.properties.runtime);
-      const worker = runtime === "dotnet" ? "dotnet-isolated" : runtime;
-      return [
-        `# Function App ${name}`,
-        `$fnParams = @{`,
-        `    ResourceGroupName     = $ResourceGroupName`,
-        `    Name                  = '${name}'`,
-        `    Location              = $Location`,
-        `    PlanName              = '${planName}'`,
-        `    StorageAccountName    = '${stName}'`,
-        `    OSType                = 'Linux'`,
-        `    Runtime               = '${worker}'`,
-        `    RuntimeVersion        = '${String(node.properties.runtimeVersion)}'`,
-        `    FunctionsVersion      = '4'`,
-        `    IdentityType          = 'SystemAssigned'`,
-        `}`,
-        `New-AzFunctionApp @fnParams | Out-Null`,
+        `$app = New-AzWebApp @appParams`,
+        // New-AzWebApp has no parameter for a Linux stack.
+        `$app.SiteConfig.LinuxFxVersion = '${fx.stack}|${fx.version}'`,
+        `$app | Set-AzWebApp | Out-Null`,
+        `Set-AzWebApp -ResourceGroupName $ResourceGroupName -Name '${name}' -HttpsOnly $${node.properties.httpsOnly !== false} -AlwaysOn $${node.properties.alwaysOn !== false} -MinTlsVersion '1.2' -AssignIdentity $true | Out-Null`,
       ];
     }
     case "staticWebApp":
@@ -160,16 +143,6 @@ function emitNode(node: GraphNode, ctx: GeneratorContext): string[] {
         `}`,
         `New-AzStaticWebApp @swaParams | Out-Null`,
       ];
-    case "aksCluster":
-      return [
-        `# AKS ${name}`,
-        `Write-Information 'Create AKS ${name} with New-AzAksCluster or deploy the generated Bicep/ARM for full node pool and networking support.' -InformationAction Continue`,
-      ];
-    case "virtualMachineScaleSet":
-      return [
-        `# Virtual Machine Scale Set ${name}`,
-        `Write-Information 'Create VMSS ${name} with New-AzVmss or deploy the generated Bicep/ARM for SSH key and network profile support.' -InformationAction Continue`,
-      ];
     case "storageAccount":
       return [
         `# Storage Account ${name}`,
@@ -179,7 +152,7 @@ function emitNode(node: GraphNode, ctx: GeneratorContext): string[] {
         `    Location              = $Location`,
         `    SkuName               = '${String(node.properties.sku)}'`,
         `    Kind                  = '${String(node.properties.kind)}'`,
-        `    MinimumTlsVersion     = '${tlsVersionToArm(String(node.properties.minTlsVersion))}'`,
+        `    MinimumTlsVersion     = '${STORAGE_MIN_TLS_ARM}'`,
         `    AllowBlobPublicAccess = $${node.properties.allowPublicAccess === true}`,
         `    PublicNetworkAccess   = '${storagePublicNetwork(node.properties) ? "Enabled" : "Disabled"}'`,
         `}`,
@@ -260,16 +233,11 @@ function emitNode(node: GraphNode, ctx: GeneratorContext): string[] {
         `}`,
         `New-AzOperationalInsightsWorkspace @logParams -Force | Out-Null`,
       ];
-    case "monitorAlert":
-      return [
-        `# Monitor Alert ${name}`,
-        `Write-Information 'Skipping alert ${name}; deploy generated Bicep/ARM for alert criteria support.' -InformationAction Continue`,
-      ];
     case "actionGroup":
       return [
         `# Action Group ${name}`,
-        `$ag = New-AzActionGroupReceiver -Name 'ops' -EmailReceiver -EmailAddress ${quote.powershell(String(node.properties.email))}`,
-        `Set-AzActionGroup -ResourceGroupName $ResourceGroupName -Name '${name}' -ShortName '${String(node.properties.shortName)}' -Receiver $ag | Out-Null`,
+        `$receiver = New-AzActionGroupEmailReceiverObject -Name 'ops' -EmailAddress ${quote.powershell(String(node.properties.email))}`,
+        `New-AzActionGroup -ResourceGroupName $ResourceGroupName -Name '${name}' -Location 'Global' -GroupShortName '${String(node.properties.shortName)}' -EmailReceiver $receiver -Enabled | Out-Null`,
       ];
     case "frontDoor":
       return [
@@ -277,14 +245,10 @@ function emitNode(node: GraphNode, ctx: GeneratorContext): string[] {
         `$fdParams = @{`,
         `    ResourceGroupName = $ResourceGroupName`,
         `    Name              = '${name}'`,
+        `    Location          = 'Global'`,
         `    SkuName           = '${String(node.properties.sku)}'`,
         `}`,
         `New-AzFrontDoorCdnProfile @fdParams | Out-Null`,
-      ];
-    case "applicationGateway":
-      return [
-        `# Application Gateway ${name}`,
-        `Write-Information 'Application Gateway ${name} requires manual frontend/listener config; see Bunya docs.' -InformationAction Continue`,
       ];
     case "apiManagement":
       return [
@@ -321,12 +285,59 @@ function emitNode(node: GraphNode, ctx: GeneratorContext): string[] {
         `}`,
         `New-AzUserAssignedIdentity @umiParams | Out-Null`,
       ];
+    case "monitorAlert":
+      return [`# Monitor Alert ${name}: ${ALERT_NOT_EXPORTED}`, `Write-Information 'Skipping alert ${name}: ${ALERT_NOT_EXPORTED}'`];
+    // Written after every resource, by grantCommands.
     case "roleAssignment":
-      return [
-        `# Role Assignment ${name}`,
-        `Write-Information 'Skipping role assignment ${name}; deploy generated Bicep/ARM for RBAC binding support.' -InformationAction Continue`,
-      ];
+    // Always deployed through the ARM template (NO_CREATE and shell-template.ts).
+    case "functionApp":
+    case "privateEndpoint":
+    case "aksCluster":
+    case "virtualMachineScaleSet":
+    case "applicationGateway":
+      return [];
   }
+}
+
+// Expression for the resource ID of a deployed node.
+function idExpression(ctx: GeneratorContext, node: GraphNode): string {
+  if (node.type === "sqlDatabase") return `(Get-AzSqlDatabase -ResourceGroupName $ResourceGroupName -ServerName '${sqlServerName(ctx, node)}' -DatabaseName '${ctx.name(node.id)}').ResourceId`;
+  return `(Get-AzResource -ResourceGroupName $ResourceGroupName -ResourceType '${ARM_TYPES[node.type]}' -Name '${ctx.name(node.id)}').ResourceId`;
+}
+
+// Roles that identity edges grant to an app's own identity. The other grants
+// go through the ARM template (scriptableGrant).
+function grantCommands(ctx: GeneratorContext): string[][] {
+  return roleGrants(ctx).map(({ principal, scope, role }) => [
+    `# ${ctx.name(principal.id)}: ${role} on ${ctx.name(scope.id)}`,
+    `$principalId = (Get-AzResource -ResourceGroupName $ResourceGroupName -ResourceType '${ARM_TYPES[principal.type]}' -Name '${ctx.name(principal.id)}').Identity.PrincipalId`,
+    `$scopeId = ${idExpression(ctx, scope)}`,
+    `if (-not (Get-AzRoleAssignment -ObjectId $principalId -RoleDefinitionName '${role}' -Scope $scopeId)) {`,
+    `    New-AzRoleAssignment -ObjectId $principalId -ObjectType 'ServicePrincipal' -RoleDefinitionName '${role}' -Scope $scopeId | Out-Null`,
+    `}`,
+  ]);
+}
+
+function diagnosticCommands(ctx: GeneratorContext): string[][] {
+  return diagnosticSettings(ctx).map(({ source, workspace, logs, storageService }) => [
+    `# Diagnostics from ${ctx.name(source.id)} to ${ctx.name(workspace.id)}`,
+    `$diagParams = @{`,
+    `    Name        = '${source.resourceName}-to-${workspace.resourceName}'`,
+    `    ResourceId  = ${idExpression(ctx, source)}${storageService ? ` + '/${storageService}/default'` : ""}`,
+    `    WorkspaceId = ${idExpression(ctx, workspace)}`,
+    ...(logs ? [`    Log         = New-AzDiagnosticSettingLogSettingsObject -Enabled $true -CategoryGroup 'allLogs'`] : []),
+    `    Metric      = New-AzDiagnosticSettingMetricSettingsObject -Enabled $true -Category 'AllMetrics'`,
+    `}`,
+    `New-AzDiagnosticSetting @diagParams | Out-Null`,
+  ]);
+}
+
+// Steps that read a resource an earlier step created would fail under -WhatIf,
+// where nothing was created, so they run only for real.
+function guarded(lines: string[], target: string): string[] {
+  if (!lines.some((line) => /\bGet-Az|\$app\b/.test(line))) return lines;
+  const [comment, ...body] = lines;
+  return [comment, `if ($PSCmdlet.ShouldProcess('${target}', 'Deploy')) {`, ...body.map((line) => `    ${line}`), `}`];
 }
 
 export function generatePowerShell(document: GraphDocument): GeneratorResult {
@@ -334,7 +345,7 @@ export function generatePowerShell(document: GraphDocument): GeneratorResult {
   if (!prepared.ok) return prepared;
   const { ctx } = prepared;
   document = ctx.source;
-  const template = templateDeployment(ctx, "powershell", NO_PRIVATE_CREATE);
+  const template = templateDeployment(ctx, "powershell", NO_PRIVATE_CREATE, NO_CREATE);
   if (template) return template;
   const rg = ctx.name(ctx.rgNode.id);
   const { hasSql } = ctx;
@@ -365,7 +376,12 @@ export function generatePowerShell(document: GraphDocument): GeneratorResult {
     ``,
   ];
 
-  for (const node of ctx.order) lines.push(...emitNode(node, ctx), "");
+  const steps = [
+    ...ctx.order.map((node) => guarded(emitNode(node, ctx), ctx.name(node.id))),
+    ...grantCommands(ctx).map((step) => guarded(step, step[0].slice(2))),
+    ...diagnosticCommands(ctx).map((step) => guarded(step, step[0].slice(2))),
+  ];
+  for (const step of steps) if (step.length > 0) lines.push(...step, "");
 
   return {
     ok: true,

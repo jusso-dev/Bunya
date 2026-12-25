@@ -272,7 +272,7 @@ describe("App Service hosting exports", () => {
       expect(shared?.properties).toMatchObject({ publicNetworkAccess: "Enabled", allowBlobPublicAccess: false });
       const sharedTf = tfBlock(file(generateTerraform(hostingGraph), "main.tf"), "azurerm_storage_account", "sthosting");
       expect(tfValue(sharedTf, "allow_nested_items_to_be_public")).toBe("false");
-      expect(tfValue(sharedTf, "public_network_access_enabled")).toBe("true");
+      expect(tfValue(sharedTf, "public_network_access")).toBe('"Enabled"');
     });
   });
 

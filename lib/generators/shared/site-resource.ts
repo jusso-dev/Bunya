@@ -2,6 +2,7 @@
 // Bicep and ARM exporters. Values are plain data; references to other
 // resources come from the exporter's Refs as expressions in its own syntax.
 import { planFamily, planKind, planSkuTier } from "@/lib/catalogue/app-service-plans";
+import { linuxFxStack, type SiteType } from "@/lib/catalogue/runtimes";
 import type { GraphNode } from "@/lib/graph/schema";
 import { GeneratorContext } from "./context";
 import { contentShareName, needsContentShare, siteHosting, type SiteHosting } from "./hosting";
@@ -12,6 +13,7 @@ export type Expr = { __expr: true; code: string };
 // An object keyed by resource IDs, e.g. identity.userAssignedIdentities.
 type IdMap = { __idmap: true; ids: Expr[] };
 export type Value = string | number | boolean | null | Expr | IdMap | Value[] | { [key: string]: Value | undefined };
+export type Props = Record<string, Value | undefined>;
 
 export function expr(code: string): Expr {
   return { __expr: true, code };
@@ -61,9 +63,8 @@ function identityBlock(hosting: SiteHosting, refs: Refs): Record<string, Value> 
 
 function linuxFxVersion(node: GraphNode, hosting: SiteHosting): string {
   if (hosting.image) return `DOCKER|${hosting.image.reference}`;
-  const runtime = String(node.properties.runtime);
-  const stack = runtime === "dotnet" ? (node.type === "functionApp" ? "DOTNET-ISOLATED" : "DOTNETCORE") : runtime.toUpperCase();
-  return `${stack}|${String(node.properties.runtimeVersion)}`;
+  const fx = linuxFxStack(node.type as SiteType, String(node.properties.runtime), hosting.runtimeVersion);
+  return `${fx.stack}|${fx.version}`;
 }
 
 function registrySettings(hosting: SiteHosting, refs: Refs): Record<string, Value> {
@@ -128,7 +129,7 @@ export function siteBody(ctx: GeneratorContext, node: GraphNode, refs: Refs): Si
         maximumInstanceCount: Number(node.properties.maximumInstanceCount),
         instanceMemoryMB: Number(node.properties.instanceMemoryMB),
       },
-      runtime: { name: hosting.workerRuntime, version: hosting.flexVersion },
+      runtime: { name: hosting.workerRuntime, version: hosting.runtimeVersion },
     };
     properties.siteConfig = {
       minTlsVersion: "1.2",

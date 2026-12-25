@@ -1,5 +1,6 @@
 import { GraphDocument } from "@/lib/graph/schema";
 import { GeneratedFile, GeneratorResult } from "./types";
+import { ALERT_NOT_EXPORTED, alertsNotExported } from "./shared/alerts";
 import { prepareGeneration } from "./shared/context";
 import { generateMermaid } from "./mermaid";
 import { getServiceDefinition } from "@/lib/catalogue/services";
@@ -24,6 +25,31 @@ export function generateReadme(document: GraphDocument): GeneratorResult {
   const mermaid = generateMermaid(document);
   if (!mermaid.ok) return mermaid;
   const mermaidContent = mermaid.files[0].content;
+
+  const alerts = alertsNotExported(ctx);
+  const secrets = [
+    ...(ctx.hasSql ? ["- SQL administrator password: `sqlAdminPassword` (Terraform `sql_admin_password`)"] : []),
+    ...(ctx.hasVmss ? ["- SSH public key for scale sets: `vmSshPublicKey` (Terraform `vmss_ssh_public_key`)"] : []),
+    ...(ctx.hasGatewayCertificate
+      ? ["- Application Gateway certificate, a base64-encoded PFX, and its password: `appGatewayCertificate` and `appGatewayCertificatePassword` (Terraform `app_gateway_certificate` and `app_gateway_certificate_password`)"]
+      : []),
+  ];
+  const bashSecrets = [
+    ...(ctx.hasSql ? ["SQL_ADMIN_PASSWORD"] : []),
+    ...(ctx.hasVmss ? ["VM_SSH_PUBLIC_KEY"] : []),
+    ...(ctx.hasGatewayCertificate ? ["APP_GATEWAY_CERTIFICATE", "APP_GATEWAY_CERTIFICATE_PASSWORD"] : []),
+  ];
+  // $pwd is PowerShell's current-directory variable, so the names avoid it.
+  const powershellSecrets = [
+    ...(ctx.hasSql ? [{ parameter: "SqlAdminPassword", variable: "$sqlPassword", prompt: "SQL admin password" }] : []),
+    ...(ctx.hasVmss ? [{ parameter: "VmSshPublicKey", variable: "$sshKey", prompt: "SSH public key" }] : []),
+    ...(ctx.hasGatewayCertificate
+      ? [
+          { parameter: "AppGatewayCertificate", variable: "$certificate", prompt: "Base64-encoded PFX" },
+          { parameter: "AppGatewayCertificatePassword", variable: "$certificatePassword", prompt: "PFX password" },
+        ]
+      : []),
+  ];
 
   const lines: string[] = [
     `# ${document.metadata.name}`,
@@ -78,8 +104,8 @@ export function generateReadme(document: GraphDocument): GeneratorResult {
     `terraform apply`,
     "```",
     ``,
-    `SQL deployments require a separately supplied sqlAdminPassword (Terraform: sql_admin_password). No default credential is generated. VM deployments require a real SSH public key.`,
-    ``,
+    ...(secrets.length > 0 ? [`Supply at deployment time; Bunya never writes a value for them:`, ``, ...secrets, ``] : []),
+    ...(alerts.length > 0 ? [`Not in the generated code: ${alerts.map((name) => `Monitor Alert \`${name}\``).join(", ")}, ${ALERT_NOT_EXPORTED}`, ``] : []),
     `### Bicep`,
     "```bash",
     `az deployment group create --resource-group ${document.metadata.resourceGroupName} \\`,
@@ -94,18 +120,15 @@ export function generateReadme(document: GraphDocument): GeneratorResult {
     ``,
     `### az CLI`,
     "```bash",
-    ctx.hasSql
-      ? `chmod +x deploy.sh && SQL_ADMIN_PASSWORD=... ./deploy.sh`
-      : `chmod +x deploy.sh && ./deploy.sh`,
+    `chmod +x deploy.sh`,
+    [...bashSecrets.map((name) => `${name}=...`), `./deploy.sh`].join(" "),
     "```",
     ``,
     `### PowerShell`,
     "```powershell",
-    ...(ctx.hasSql ? [`$pwd = Read-Host -AsSecureString 'SQL admin password'`] : []),
     `Connect-AzAccount`,
-    ctx.hasSql
-      ? `./Deploy-Infrastructure.ps1 -SqlAdminPassword $pwd -WhatIf`
-      : `./Deploy-Infrastructure.ps1 -WhatIf`,
+    ...powershellSecrets.map(({ variable, prompt }) => `${variable} = Read-Host -AsSecureString '${prompt}'`),
+    [`./Deploy-Infrastructure.ps1`, ...powershellSecrets.map(({ parameter, variable }) => `-${parameter} ${variable}`), `-WhatIf`].join(" "),
     "```",
     ``,
     `### Azure Policy guardrails`,

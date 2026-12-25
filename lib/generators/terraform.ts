@@ -21,7 +21,10 @@ import { quote } from "./shared/quote";
 import { terraformIdentifier } from "./shared/naming";
 import { isSite, privateEndpointTarget, subnetDelegations } from "@/lib/graph/topology";
 import { storagePublicNetwork } from "@/lib/catalogue/services";
-import { DIAGNOSTIC_SOURCES, tlsVersionToArm } from "@/lib/catalogue/azure";
+import { GATEWAY_PARTS, WAF_RULE_SET, gatewayOf } from "./shared/app-gateway";
+import { ALERT_NOT_EXPORTED } from "./shared/alerts";
+import { diagnosticSettings } from "./shared/diagnostics";
+import { STORAGE_MIN_TLS_ARM } from "@/lib/catalogue/azure";
 import { isServerlessPlan } from "@/lib/catalogue/app-service-plans";
 
 const TF_TYPES: Partial<Record<ServiceType, string>> = {
@@ -42,7 +45,6 @@ const TF_TYPES: Partial<Record<ServiceType, string>> = {
   keyVault: "azurerm_key_vault",
   applicationInsights: "azurerm_application_insights",
   logAnalytics: "azurerm_log_analytics_workspace",
-  monitorAlert: "azurerm_monitor_metric_alert",
   actionGroup: "azurerm_monitor_action_group",
   frontDoor: "azurerm_cdn_frontdoor_profile",
   applicationGateway: "azurerm_application_gateway",
@@ -69,11 +71,6 @@ function tagsBlock(ctx: GeneratorContext, node: GraphNode): string {
     .map(([k, v]) => `    ${quote.hcl(k)} = ${quote.hcl(v)}`)
     .join("\n");
   return `  tags = {\n${lines}\n  }`;
-}
-
-function alertSeverityNumber(severity: unknown): number {
-  const parsed = Number.parseInt(String(severity ?? "Sev2").replace(/^Sev/i, ""), 10);
-  return Number.isInteger(parsed) && parsed >= 0 && parsed <= 4 ? parsed : 2;
 }
 
 function emitResourceGroup(node: GraphNode, ctx: GeneratorContext): string {
@@ -265,7 +262,7 @@ function emitAppService(node: GraphNode, ctx: GeneratorContext): string {
   const ident = ctx.identifiers.get(node.id);
   const hosting = siteHosting(ctx, node);
   const runtime = String(node.properties.runtime);
-  const runtimeVersion = String(node.properties.runtimeVersion);
+  const { runtimeVersion } = hosting;
   const planRef = `${ref(ctx, hosting.plan)}.id`;
   const settings = connectionSettings(ctx, node, hosting, true);
   const stack = hosting.image
@@ -313,7 +310,7 @@ function emitFunctionApp(node: GraphNode, ctx: GeneratorContext): string {
 function emitLinuxFunctionApp(node: GraphNode, ctx: GeneratorContext, hosting: SiteHosting): string {
   const ident = ctx.identifiers.get(node.id);
   const runtime = String(node.properties.runtime);
-  const runtimeVersion = String(node.properties.runtimeVersion);
+  const { runtimeVersion } = hosting;
   const planRef = `${ref(ctx, hosting.plan)}.id`;
   const storage = ref(ctx, hosting.storage!);
   const settings = connectionSettings(ctx, node, hosting, false);
@@ -400,7 +397,7 @@ function emitFlexFunctionApp(node: GraphNode, ctx: GeneratorContext, hosting: Si
     `  storage_authentication_type   = "StorageAccountConnectionString"`,
     `  storage_access_key            = ${storage}.primary_access_key`,
     `  runtime_name                  = "${hosting.workerRuntime}"`,
-    `  runtime_version               = "${hosting.flexVersion}"`,
+    `  runtime_version               = "${hosting.runtimeVersion}"`,
     `  maximum_instance_count        = ${Number(node.properties.maximumInstanceCount)}`,
     `  instance_memory_in_mb         = ${Number(node.properties.instanceMemoryMB)}`,
     `  public_network_access_enabled = ${node.properties.publicNetworkAccess !== false}`,
@@ -570,7 +567,6 @@ function emitStorageAccount(node: GraphNode, ctx: GeneratorContext): string {
   const sku = String(node.properties.sku);
   const kind = String(node.properties.kind);
   const allowPublic = node.properties.allowPublicAccess === true;
-  const tls = String(node.properties.minTlsVersion);
   const tier = sku.startsWith("Premium") ? "Premium" : "Standard";
   const replication = sku.split("_")[1] ?? "LRS";
   const hns = node.properties.hierarchicalNamespace === true;
@@ -584,9 +580,9 @@ function emitStorageAccount(node: GraphNode, ctx: GeneratorContext): string {
     `  account_tier                    = "${tier}"`,
     `  account_replication_type        = "${replication}"`,
     `  account_kind                    = "${kind}"`,
-    `  min_tls_version                 = "${tlsVersionToArm(tls)}"`,
+    `  min_tls_version                 = "${STORAGE_MIN_TLS_ARM}"`,
     `  allow_nested_items_to_be_public = ${allowPublic}`,
-    `  public_network_access_enabled   = ${storagePublicNetwork(node.properties)}`,
+    `  public_network_access           = "${storagePublicNetwork(node.properties) ? "Enabled" : "Disabled"}"`,
     `  is_hns_enabled                  = ${hns}`,
     tagsBlock(ctx, node),
     `}`,
@@ -739,26 +735,157 @@ function emitFrontDoor(node: GraphNode, ctx: GeneratorContext): string {
 
 function emitApplicationGateway(node: GraphNode, ctx: GeneratorContext): string {
   const ident = ctx.identifiers.get(node.id);
-  const sku = String(node.properties.sku);
-  const capacity = Number(node.properties.capacity);
-  return [
+  const gateway = gatewayOf(ctx, node);
+  const p = GATEWAY_PARTS;
+  const place = [`  resource_group_name = ${rgRef(ctx, node)}.name`, `  location            = ${rgRef(ctx, node)}.location`];
+  const tags = tagsBlock(ctx, node);
+  const listener = (name: string, port: string, protocol: string, extra: string[] = []) => [
+    ``,
+    `  http_listener {`,
+    `    name                           = "${name}"`,
+    `    frontend_ip_configuration_name = "${p.frontend}"`,
+    `    frontend_port_name             = "${port}"`,
+    `    protocol                       = "${protocol}"`,
+    ...extra,
+    `  }`,
+  ];
+  const port = (name: string, number: number) => [``, `  frontend_port {`, `    name = "${name}"`, `    port = ${number}`, `  }`];
+  const companions = [
     autoComment(ctx, node.id),
-    `# Application Gateway requires further configuration (frontend IP, listeners, backend pools).`,
-    `# Bunya emits the resource shell; configure pools to match your backends.`,
+    `resource "azurerm_public_ip" "${ident}" {`,
+    `  name                = "${gateway.publicIpName}"`,
+    ...place,
+    `  allocation_method   = "Static"`,
+    `  sku                 = "Standard"`,
+    tags,
+    `}`,
+    ...(gateway.waf
+      ? [
+          ``,
+          `resource "azurerm_web_application_firewall_policy" "${ident}" {`,
+          `  name                = "${gateway.wafPolicyName}"`,
+          ...place,
+          ``,
+          `  policy_settings {`,
+          `    enabled = true`,
+          `    mode    = "Prevention"`,
+          `  }`,
+          ``,
+          `  managed_rules {`,
+          `    managed_rule_set {`,
+          `      type    = "${WAF_RULE_SET.type}"`,
+          `      version = "${WAF_RULE_SET.version}"`,
+          `    }`,
+          `  }`,
+          tags,
+          `}`,
+        ]
+      : []),
+    ``,
+  ];
+  if (!companions[0]) companions.shift();
+  return [
+    ...companions,
     `resource "azurerm_application_gateway" "${ident}" {`,
     `  name                = "${ctx.name(node.id)}"`,
-    `  resource_group_name = ${rgRef(ctx, node)}.name`,
-    `  location            = ${rgRef(ctx, node)}.location`,
+    ...place,
+    ...(gateway.waf ? [`  firewall_policy_id  = azurerm_web_application_firewall_policy.${ident}.id`] : []),
     ``,
     `  sku {`,
-    `    name     = "${sku}"`,
-    `    tier     = "${sku}"`,
-    `    capacity = ${capacity}`,
+    `    name     = "${gateway.sku}"`,
+    `    tier     = "${gateway.sku}"`,
+    `    capacity = ${gateway.capacity}`,
     `  }`,
-    `  # gateway_ip_configuration, frontend_port, frontend_ip_configuration etc. go here.`,
-    tagsBlock(ctx, node),
+    ``,
+    `  gateway_ip_configuration {`,
+    `    name      = "${p.ipConfiguration}"`,
+    `    subnet_id = ${ref(ctx, gateway.subnet)}.id`,
+    `  }`,
+    ``,
+    `  frontend_ip_configuration {`,
+    `    name                 = "${p.frontend}"`,
+    `    public_ip_address_id = azurerm_public_ip.${ident}.id`,
+    `  }`,
+    ...port(p.httpPort, 80),
+    ...(gateway.https
+      ? [
+          ...port(p.httpsPort, 443),
+          ``,
+          `  ssl_certificate {`,
+          `    name     = "${p.certificate}"`,
+          `    data     = var.app_gateway_certificate`,
+          `    password = var.app_gateway_certificate_password`,
+          `  }`,
+        ]
+      : []),
+    ``,
+    `  ssl_policy {`,
+    `    policy_type = "Predefined"`,
+    `    policy_name = "AppGwSslPolicy20220101"`,
+    `  }`,
+    ``,
+    `  backend_address_pool {`,
+    `    name  = "${p.pool}"`,
+    ...(gateway.backend ? [`    fqdns = [${ref(ctx, gateway.backend)}.default_hostname]`] : []),
+    `  }`,
+    ...(gateway.backend
+      ? [
+          ``,
+          `  probe {`,
+          `    name                                      = "${p.probe}"`,
+          `    protocol                                  = "Https"`,
+          `    path                                      = "/"`,
+          `    interval                                  = 30`,
+          `    timeout                                   = 30`,
+          `    unhealthy_threshold                       = 3`,
+          `    pick_host_name_from_backend_http_settings = true`,
+          `  }`,
+        ]
+      : []),
+    ``,
+    `  backend_http_settings {`,
+    `    name                                = "${p.settings}"`,
+    `    port                                = 443`,
+    `    protocol                            = "Https"`,
+    `    cookie_based_affinity               = "Disabled"`,
+    `    request_timeout                     = 30`,
+    `    pick_host_name_from_backend_address = ${gateway.backend !== null}`,
+    ...(gateway.backend ? [`    probe_name                          = "${p.probe}"`] : []),
+    `  }`,
+    ...listener(p.httpListener, p.httpPort, "Http"),
+    ...(gateway.https
+      ? [
+          ...listener(p.httpsListener, p.httpsPort, "Https", [`    ssl_certificate_name           = "${p.certificate}"`]),
+          ``,
+          `  redirect_configuration {`,
+          `    name                 = "${p.redirect}"`,
+          `    redirect_type        = "Permanent"`,
+          `    target_listener_name = "${p.httpsListener}"`,
+          `    include_path         = true`,
+          `    include_query_string = true`,
+          `  }`,
+          ``,
+          `  request_routing_rule {`,
+          `    name                        = "${p.redirectRule}"`,
+          `    rule_type                   = "Basic"`,
+          `    priority                    = 200`,
+          `    http_listener_name          = "${p.httpListener}"`,
+          `    redirect_configuration_name = "${p.redirect}"`,
+          `  }`,
+        ]
+      : []),
+    ``,
+    `  request_routing_rule {`,
+    `    name                       = "${p.rule}"`,
+    `    rule_type                  = "Basic"`,
+    `    priority                   = 100`,
+    `    http_listener_name         = "${gateway.https ? p.httpsListener : p.httpListener}"`,
+    `    backend_address_pool_name  = "${p.pool}"`,
+    `    backend_http_settings_name = "${p.settings}"`,
+    `  }`,
+    tags,
     `}`,
-  ].filter(Boolean).join("\n");
+  ].join("\n");
 }
 
 function emitApiManagement(node: GraphNode, ctx: GeneratorContext): string {
@@ -857,39 +984,7 @@ function emitActionGroup(node: GraphNode, ctx: GeneratorContext): string {
 }
 
 function emitMonitorAlert(node: GraphNode, ctx: GeneratorContext): string {
-  const ident = ctx.identifiers.get(node.id);
-  const actionGroup = targetOfType(ctx, node.id, "depends_on", "actionGroup");
-  return [
-    autoComment(ctx, node.id),
-    `# Monitor Alert ${ctx.name(node.id)}: tune metric_name/threshold for the workload before production.`,
-    `resource "azurerm_monitor_metric_alert" "${ident}" {`,
-    `  name                = "${ctx.name(node.id)}"`,
-    `  resource_group_name = ${rgRef(ctx, node)}.name`,
-    `  scopes              = [${rgRef(ctx, node)}.id]`,
-    `  description         = "${String(node.properties.condition)}"`,
-    `  enabled             = ${node.properties.enabled !== false}`,
-    `  frequency           = "PT5M"`,
-    `  window_size         = "PT5M"`,
-    `  severity            = ${alertSeverityNumber(node.properties.severity)}`,
-    ``,
-    `  criteria {`,
-    `    metric_namespace = "Microsoft.Resources/subscriptions/resourceGroups"`,
-    `    metric_name      = "AllMetrics"`,
-    `    aggregation      = "Total"`,
-    `    operator         = "GreaterThan"`,
-    `    threshold        = 0`,
-    `  }`,
-    ...(actionGroup
-      ? [
-          ``,
-          `  action {`,
-          `    action_group_id = ${ref(ctx, actionGroup)}.id`,
-          `  }`,
-        ]
-      : []),
-    tagsBlock(ctx, node),
-    `}`,
-  ].filter(Boolean).join("\n");
+  return `# Monitor Alert ${ctx.name(node.id)}: ${ALERT_NOT_EXPORTED}`;
 }
 
 function emitRoleAssignmentNode(node: GraphNode, ctx: GeneratorContext): string {
@@ -930,34 +1025,25 @@ const EMITTERS: Record<ServiceType, (node: GraphNode, ctx: GeneratorContext) => 
 };
 
 function emitDiagnostics(ctx: GeneratorContext): string {
-  const blocks: string[] = [];
-  const seen = new Set<string>();
-  for (const edge of ctx.edges) {
-    const source = ctx.nodesById.get(edge.source)!;
-    const target = ctx.nodesById.get(edge.target)!;
-    if (edge.kind !== "diagnostic" || target.type !== "logAnalytics" || !DIAGNOSTIC_SOURCES.has(source.type)) continue;
-    const key = JSON.stringify([edge.source, edge.target]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const sIdent = ctx.identifiers.get(source.id);
-    const tIdent = ctx.identifiers.get(target.id);
-    blocks.push(
-      [
+  return diagnosticSettings(ctx)
+    .map(({ source, workspace, logs, storageService }) => {
+      const sIdent = ctx.identifiers.get(source.id);
+      const tIdent = ctx.identifiers.get(workspace.id);
+      // Storage writes its logs per service, not on the account.
+      const target = storageService ? `"\${${ref(ctx, source)}.id}/${storageService}/default"` : `${ref(ctx, source)}.id`;
+      return [
         `resource "azurerm_monitor_diagnostic_setting" "${sIdent}_to_${tIdent}" {`,
         `  name                       = "${sIdent}-to-${tIdent}"`,
-        `  target_resource_id         = ${ref(ctx, source)}.id`,
-        `  log_analytics_workspace_id = ${ref(ctx, target)}.id`,
-        `  enabled_log {`,
-        `    category_group = "allLogs"`,
-        `  }`,
+        `  target_resource_id         = ${target}`,
+        `  log_analytics_workspace_id = ${ref(ctx, workspace)}.id`,
+        ...(logs ? [`  enabled_log {`, `    category_group = "allLogs"`, `  }`] : []),
         `  enabled_metric {`,
         `    category = "AllMetrics"`,
         `  }`,
         `}`,
-      ].join("\n"),
-    );
-  }
-  return blocks.join("\n\n");
+      ].join("\n");
+    })
+    .join("\n\n");
 }
 
 function grantName(ctx: GeneratorContext, { principal, scope, role }: Pick<RoleGrant, "principal" | "scope" | "role">): string {
@@ -992,7 +1078,9 @@ function renderVersionsFile(): GeneratedFile {
       `  required_providers {`,
       `    azurerm = {`,
       `      source  = "hashicorp/azurerm"`,
-      `      version = "~> 5.0"`,
+      // 5.5 added storage public_network_access, which replaces the
+      // deprecated public_network_access_enabled.
+      `      version = "~> 5.5"`,
       `    }`,
       `  }`,
       `}`,
@@ -1036,6 +1124,22 @@ function renderVariablesFile(ctx: GeneratorContext): GeneratedFile {
       `variable "vmss_ssh_public_key" {`,
       `  type      = string`,
       `  sensitive = true`,
+      `}`,
+      ``,
+    );
+  }
+  if (ctx.hasGatewayCertificate) {
+    lines.push(
+      `variable "app_gateway_certificate" {`,
+      `  description = "Base64-encoded PFX for the Application Gateway HTTPS listener."`,
+      `  type        = string`,
+      `  sensitive   = true`,
+      `}`,
+      ``,
+      `variable "app_gateway_certificate_password" {`,
+      `  description = "Password of the PFX."`,
+      `  type        = string`,
+      `  sensitive   = true`,
       `}`,
       ``,
     );

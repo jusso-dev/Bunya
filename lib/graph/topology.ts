@@ -1,7 +1,8 @@
 import type { GraphDocument, GraphNode, ServiceType } from "./schema";
 import { isServerlessPlan, parseContainerImage, planFamily } from "@/lib/catalogue/app-service-plans";
-import { storagePublicNetwork } from "@/lib/catalogue/services";
-import { PRIVATE_LINK_TARGETS, privateDnsZoneFor } from "@/lib/catalogue/azure";
+import { canonicalRuntimeVersion, runtimeLabel, suggestedRuntimeVersion, type SiteType } from "@/lib/catalogue/runtimes";
+import { getServiceDefinition, storagePublicNetwork } from "@/lib/catalogue/services";
+import { ARM_TYPES, PRIVATE_LINK_TARGETS, privateDnsZoneFor, registryName } from "@/lib/catalogue/azure";
 
 // Azure placement rules Bunya can draw. A Virtual Network holds only subnets
 // (VNet-injected services join a subnet through a network edge), an App
@@ -115,11 +116,10 @@ const FLEX_RUNTIME_VERSIONS: Record<string, readonly string[]> = {
   python: ["3.10", "3.11", "3.12", "3.13", "3.14"],
 };
 
-// Canonical Flex runtime version: "22-lts" -> "22", .NET "8" -> "8.0".
-// Exporters emit this same value, so validation and output always agree.
-export function flexRuntimeVersion(runtime: string, version: string): string {
-  const trimmed = version.trim().replace(/-lts$/i, "");
-  return runtime === "dotnet" && /^\d+$/.test(trimmed) ? `${trimmed}.0` : trimmed;
+// The app's runtime version as Azure writes it, or null when it is not a
+// version of the app's runtime. Exporters emit this same value.
+export function siteRuntimeVersion(site: GraphNode): string | null {
+  return canonicalRuntimeVersion(site.type as SiteType, String(site.properties.runtime ?? "node"), String(site.properties.runtimeVersion ?? ""));
 }
 
 // Storage sub-resources a Function App needs over Private Endpoints when its
@@ -177,7 +177,7 @@ export function siteRegistry(document: GraphDocument, site: GraphNode): GraphNod
   const image = parseContainerImage(String(site.properties.containerImage ?? ""));
   if (!image) return undefined;
   const host = image.registryHost.toLowerCase();
-  return document.nodes.find((node) => node.type === "containerRegistry" && `${node.resourceName.toLowerCase()}.azurecr.io` === host);
+  return document.nodes.find((node) => node.type === "containerRegistry" && `${registryName(node.resourceName).toLowerCase()}.azurecr.io` === host);
 }
 
 // True when the site, or a user-assigned identity it carries, has an identity
@@ -202,6 +202,11 @@ function hostingProblems(document: GraphDocument): TopologyProblem[] {
       problems.push({ nodeIds: [site.id, registry.id], message: `${label(site)} pulls its image from ${label(registry)} with registry credentials, which Bunya does not export. Draw an identity edge from the app (or a user-assigned identity it uses) to the registry so the exported code pulls with managed identity and grants AcrPull.`, kind: "bunya" });
     }
     const sku = plan ? String(plan.properties.sku) : "B1";
+    const runtime = String(site.properties.runtime ?? "node");
+    const version = siteRuntimeVersion(site);
+    if (!site.properties.containerImage && version === null) {
+      problems.push({ nodeIds: [site.id], message: `${label(site)} runs ${runtimeLabel(runtime)}, but its version "${String(site.properties.runtimeVersion ?? "")}" is not a ${runtimeLabel(runtime)} version; set the runtime version, for example ${suggestedRuntimeVersion(site.type as SiteType, runtime) ?? "a supported release"}.`, kind: "azure" });
+    }
     const backingStorage = site.type === "functionApp"
       ? document.edges.filter((edge) => edge.source === site.id && edge.kind === "data").map((edge) => byId.get(edge.target)).find((target) => target?.type === "storageAccount")
       : undefined;
@@ -234,10 +239,8 @@ function hostingProblems(document: GraphDocument): TopologyProblem[] {
     if (site.properties.containerImage && isServerlessPlan(sku)) {
       problems.push({ nodeIds: pair, message: `${label(site)} runs a container image, which ${label(plan)} (${sku}) does not support; use an Elastic Premium or dedicated plan, or clear the image.`, kind: "azure" });
     }
-    if (family === "flex" && site.type === "functionApp") {
-      const runtime = String(site.properties.runtime ?? "node");
+    if (family === "flex" && site.type === "functionApp" && version !== null) {
       const allowed = FLEX_RUNTIME_VERSIONS[runtime] ?? [];
-      const version = flexRuntimeVersion(runtime, String(site.properties.runtimeVersion ?? ""));
       if (!allowed.includes(version)) {
         problems.push({ nodeIds: pair, message: `${label(site)} uses ${runtime} ${String(site.properties.runtimeVersion)}, which Flex Consumption no longer accepts for new deployments (a running app keeps working); use ${runtime} ${allowed.join(", ")} to export it.`, kind: "bunya" });
       }
@@ -281,6 +284,103 @@ function hostingProblems(document: GraphDocument): TopologyProblem[] {
   return problems;
 }
 
+// The apps an Application Gateway forwards to: those joined by a network edge.
+// A dependency only orders the deployment; it must never publish an app.
+export function gatewayBackends(document: GraphDocument, gateway: GraphNode): GraphNode[] {
+  const byId = new Map(document.nodes.map((node) => [node.id, node]));
+  const targets = document.edges.filter((edge) => edge.source === gateway.id && edge.kind === "network").map((edge) => byId.get(edge.target));
+  return [...new Set(targets)].filter((target): target is GraphNode => isSite(target));
+}
+
+function gatewayProblems(document: GraphDocument): TopologyProblem[] {
+  const problems: TopologyProblem[] = [];
+  const byId = new Map(document.nodes.map((node) => [node.id, node]));
+  const members = (subnetId: string) =>
+    document.edges
+      .filter((edge) => edge.target === subnetId && edge.kind === "network")
+      .map((edge) => byId.get(edge.source))
+      .filter((source): source is GraphNode => !!source && source.type !== "networkSecurityGroup");
+  for (const gateway of document.nodes.filter((node) => node.type === "applicationGateway")) {
+    const backends = gatewayBackends(document, gateway);
+    if (backends.length > 1) {
+      problems.push({ nodeIds: [gateway.id, ...backends.map((site) => site.id)], message: `${label(gateway)} forwards to ${backends.length} apps (${backends.map(label).join(", ")}), and Bunya does not model the host or path rules that choose between them; connect one app per gateway to export it, then add the other rules.`, kind: "bunya" });
+    }
+    const subnets = document.edges
+      .filter((edge) => edge.source === gateway.id && edge.kind === "network")
+      .map((edge) => byId.get(edge.target))
+      .filter((target): target is GraphNode => target?.type === "subnet");
+    for (const subnet of subnets) {
+      // Delegated subnets are reported with the app that needs the delegation.
+      const others = members(subnet.id).filter((node) => node.type !== "applicationGateway" && !isSite(node));
+      if (others.length > 0) {
+        problems.push({ nodeIds: [gateway.id, subnet.id, ...others.map((node) => node.id)], message: `${label(gateway)} needs a subnet of its own, but ${label(subnet)} also holds ${others.map(label).join(", ")}; Azure allows only Application Gateways in that subnet.`, kind: "azure" });
+      }
+    }
+  }
+  for (const subnet of document.nodes.filter((node) => node.type === "subnet")) {
+    const sharing = [...new Set(members(subnet.id))].filter((node) => node.type === "applicationGateway");
+    if (sharing.length === 0) continue;
+    // Azure reserves five addresses, and each instance of every gateway in the subnet takes one.
+    const range = parseCidr(subnet.properties.addressPrefix);
+    const capacity = sharing.reduce((sum, gateway) => sum + Number(gateway.properties.capacity), 0);
+    if (range && range.end - range.start + 1 - 5 < capacity) {
+      problems.push({ nodeIds: [...sharing.map((gateway) => gateway.id), subnet.id], message: `${label(subnet)} (${String(subnet.properties.addressPrefix)}) is too small for the ${capacity} instance${capacity === 1 ? "" : "s"} of ${sharing.map(label).join(", ")}; Microsoft recommends a /24.`, kind: "azure" });
+    }
+  }
+  return problems;
+}
+
+// Settings the catalogue still loads, so older diagrams and imports open, but
+// that Azure no longer lets anyone create.
+function retiredProblems(document: GraphDocument): TopologyProblem[] {
+  return document.nodes.flatMap((node): TopologyProblem[] => {
+    if (node.type === "logAnalytics" && node.properties.sku === "Free") {
+      return [{ nodeIds: [node.id], message: `${label(node)} uses the Free pricing tier, which Azure closed to new workspaces on 1 July 2022; use PerGB2018.`, kind: "azure" }];
+    }
+    if (node.type === "storageAccount" && node.properties.kind === "BlobStorage") {
+      return [{ nodeIds: [node.id], message: `${label(node)} is a legacy BlobStorage account, a kind Azure retired on 13 October 2026 and no longer creates; use StorageV2.`, kind: "azure" }];
+    }
+    return [];
+  });
+}
+
+// Azure allows one resource of a type per name: within its Virtual Network for
+// a subnet, everywhere for a name that is part of a public address, otherwise
+// within its Resource Group.
+function nameProblems(document: GraphDocument): TopologyProblem[] {
+  const byId = new Map(document.nodes.map((node) => [node.id, node]));
+  const fallback = document.nodes.find((node) => node.type === "resourceGroup")?.id ?? "";
+  const scopeOf = (node: GraphNode): string => {
+    if (node.type === "subnet") return subnetVirtualNetwork(document, node)?.id ?? "";
+    // Bunya names a database's server after the database.
+    if (node.type === "resourceGroup" || node.type === "sqlDatabase" || getServiceDefinition(node.type).azureNamePattern.endsWith("global")) return "";
+    let parent = node.parentId ? byId.get(node.parentId) : undefined;
+    while (parent && parent.type !== "resourceGroup") parent = parent.parentId ? byId.get(parent.parentId) : undefined;
+    return parent?.id ?? fallback;
+  };
+  const byName = new Map<string, GraphNode[]>();
+  for (const node of document.nodes) {
+    // Exports name role assignments themselves and leave alerts out.
+    if (node.type === "roleAssignment" || node.type === "monitorAlert") continue;
+    const name = node.type === "privateDnsZone" ? String(node.properties.zoneName) : node.type === "containerRegistry" ? registryName(node.resourceName) : node.resourceName;
+    const key = `${ARM_TYPES[node.type]}|${scopeOf(node)}|${name}`.toLowerCase();
+    byName.set(key, [...(byName.get(key) ?? []), node]);
+  }
+  return [...byName.values()].filter((nodes) => nodes.length > 1).map((nodes) => ({
+    nodeIds: nodes.map((node) => node.id),
+    message: nodes[0].type === "sqlDatabase"
+      ? `${nodes.map(label).join(" and ")} have the same name, and Bunya names each database's server after it; rename one in the inspector.`
+      : `${nodes.map(label).join(" and ")} would be the same resource in Azure; ${nodes[0].type === "privateDnsZone" ? "keep one zone and connect it to both" : "rename one in the inspector"}.`,
+    kind: nodes[0].type === "sqlDatabase" ? "bunya" : "azure",
+  }));
+}
+
+// Every address range of a VNet; a subnet may sit in any of them.
+export function addressSpaces(vnet: GraphNode): unknown[] {
+  const { addressSpace, additionalAddressSpaces } = vnet.properties;
+  return [addressSpace, ...(Array.isArray(additionalAddressSpaces) ? additionalAddressSpaces : [])];
+}
+
 export function topologyProblems(document: GraphDocument): TopologyProblem[] {
   const problems: TopologyProblem[] = [];
   const byId = new Map(document.nodes.map((node) => [node.id, node]));
@@ -312,8 +412,7 @@ export function topologyProblems(document: GraphDocument): TopologyProblem[] {
 
   for (const [vnetId, subnets] of subnetsByVnet) {
     const vnet = byId.get(vnetId)!;
-    // A subnet may sit in any of the VNet's address ranges.
-    const spaces = [vnet.properties.addressSpace, ...(Array.isArray(vnet.properties.additionalAddressSpaces) ? vnet.properties.additionalAddressSpaces : [])]
+    const spaces = addressSpaces(vnet)
       .map(parseCidr)
       .filter((space): space is Cidr => space !== null);
     const ranges = subnets.map((subnet) => ({ subnet, range: parseCidr(subnet.properties.addressPrefix) }));
@@ -350,7 +449,13 @@ export function topologyProblems(document: GraphDocument): TopologyProblem[] {
     }
   }
 
-  problems.push(...hostingProblems(document));
+  for (const endpoint of document.nodes.filter((node) => node.type === "privateEndpoint")) {
+    if (!privateEndpointTarget(document, endpoint)) {
+      problems.push({ nodeIds: [endpoint.id], message: `${label(endpoint)} is not connected to a service; draw a network edge from it to the service it makes private.`, kind: "azure" });
+    }
+  }
+
+  problems.push(...nameProblems(document), ...hostingProblems(document), ...gatewayProblems(document), ...retiredProblems(document));
   return problems;
 }
 

@@ -34,8 +34,14 @@ function portMatches(range: string | undefined, port: string): boolean {
   return false;
 }
 
-function isInternetSource(prefix: string | undefined): boolean {
-  return prefix === "*" || prefix === "Internet" || prefix === "0.0.0.0/0" || prefix === "::/0";
+// `prefix` may be a comma-separated list; one open entry opens the rule.
+function includesInternet(prefix: string | undefined): boolean {
+  return addressPrefixes(prefix).some((part) => ["*", "internet", "any", "0.0.0.0/0", "::/0"].includes(part));
+}
+
+// An imported rule keeps a list of prefixes comma-separated.
+function addressPrefixes(prefix: string | undefined): string[] {
+  return (prefix ?? "").split(",").map((part) => part.trim().toLowerCase());
 }
 
 function coversGatewayPorts(range: string | undefined): boolean {
@@ -76,7 +82,7 @@ export const EXPANSION_NSG_RULES: RuleEntry[] = [
       return rules.some(
         (r) =>
           r.access === "Allow" &&
-          isInternetSource(r.sourceAddressPrefix) &&
+          includesInternet(r.sourceAddressPrefix) &&
           (r.destinationPortRange === "*" || r.destinationPortRange === undefined),
       );
     },
@@ -105,7 +111,7 @@ export const EXPANSION_NSG_RULES: RuleEntry[] = [
           r.access === "Allow" &&
           (r.protocol === "Tcp" || r.protocol === "*" || r.protocol === undefined) &&
           portMatches(r.destinationPortRange, "3389") &&
-          isInternetSource(r.sourceAddressPrefix),
+          includesInternet(r.sourceAddressPrefix),
       );
     },
   }),
@@ -133,7 +139,7 @@ export const EXPANSION_NSG_RULES: RuleEntry[] = [
           r.access === "Allow" &&
           (r.protocol === "Tcp" || r.protocol === "*" || r.protocol === undefined) &&
           portMatches(r.destinationPortRange, "22") &&
-          isInternetSource(r.sourceAddressPrefix),
+          includesInternet(r.sourceAddressPrefix),
       );
     },
   }),
@@ -190,7 +196,7 @@ export const EXPANSION_NSG_RULES: RuleEntry[] = [
     predicate: (n) => {
       const rules = inboundRulesOf(n);
       return rules.some(
-        (r) => r.access === "Allow" && isInternetSource(r.sourceAddressPrefix),
+        (r) => r.access === "Allow" && includesInternet(r.sourceAddressPrefix),
       );
     },
   }),
@@ -296,7 +302,7 @@ export const EXPANSION_NSG_RULES: RuleEntry[] = [
             const ok = rules.some(
               (r) =>
                 r.access === "Allow" &&
-                r.sourceAddressPrefix === "GatewayManager" &&
+                addressPrefixes(r.sourceAddressPrefix).includes("gatewaymanager") &&
                 (r.protocol === "Tcp" || r.protocol === "*") &&
                 coversGatewayPorts(r.destinationPortRange),
             );
@@ -332,9 +338,7 @@ export const EXPANSION_NSG_RULES: RuleEntry[] = [
         const offending = rules.some(
           (r) =>
             r.access === "Allow" &&
-            (r.destinationAddressPrefix === "*" ||
-              r.destinationAddressPrefix === "Internet" ||
-              r.destinationAddressPrefix === "0.0.0.0/0"),
+            includesInternet(r.destinationAddressPrefix),
         );
         if (offending) findings.push({ nodeIds: [nsg.id] });
       }

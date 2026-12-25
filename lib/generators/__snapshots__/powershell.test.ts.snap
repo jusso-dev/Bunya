@@ -13,7 +13,8 @@ exports[`generatePowerShell > snapshots first-cut script 1`] = `
 .NOTES
     Requires Az.Accounts, Az.Resources, Az.Websites, Az.Storage, Az.KeyVault,
     Az.Sql, Az.CosmosDB, Az.Network, Az.OperationalInsights, Az.ApplicationInsights,
-    Az.ApiManagement, Az.ContainerRegistry, Az.ManagedServiceIdentity.
+    Az.ApiManagement, Az.ContainerRegistry, Az.ManagedServiceIdentity,
+    Az.Monitor, Az.Cdn, Az.PrivateDns.
 #>
 
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
@@ -76,13 +77,26 @@ $kvParams = @{
 New-AzKeyVault @kvParams | Out-Null
 
 # App Service app-first-cut
-$appParams = @{
-    ResourceGroupName = $ResourceGroupName
-    Name              = 'app-first-cut'
-    Location          = $Location
-    AppServicePlan    = 'plan-first-cut'
+if ($PSCmdlet.ShouldProcess('app-first-cut', 'Deploy')) {
+    $appParams = @{
+        ResourceGroupName = $ResourceGroupName
+        Name              = 'app-first-cut'
+        Location          = $Location
+        AppServicePlan    = 'plan-first-cut'
+    }
+    $app = New-AzWebApp @appParams
+    $app.SiteConfig.LinuxFxVersion = 'NODE|22-lts'
+    $app | Set-AzWebApp | Out-Null
+    Set-AzWebApp -ResourceGroupName $ResourceGroupName -Name 'app-first-cut' -HttpsOnly $true -AlwaysOn $true -MinTlsVersion '1.2' -AssignIdentity $true | Out-Null
 }
-New-AzWebApp @appParams | Out-Null
-Set-AzWebApp -ResourceGroupName $ResourceGroupName -Name 'app-first-cut' -HttpsOnly $true -AssignIdentity $true | Out-Null
+
+# app-first-cut: Key Vault Secrets User on kv-first-cut-11vqlt
+if ($PSCmdlet.ShouldProcess('app-first-cut: Key Vault Secrets User on kv-first-cut-11vqlt', 'Deploy')) {
+    $principalId = (Get-AzResource -ResourceGroupName $ResourceGroupName -ResourceType 'Microsoft.Web/sites' -Name 'app-first-cut').Identity.PrincipalId
+    $scopeId = (Get-AzResource -ResourceGroupName $ResourceGroupName -ResourceType 'Microsoft.KeyVault/vaults' -Name 'kv-first-cut-11vqlt').ResourceId
+    if (-not (Get-AzRoleAssignment -ObjectId $principalId -RoleDefinitionName 'Key Vault Secrets User' -Scope $scopeId)) {
+        New-AzRoleAssignment -ObjectId $principalId -ObjectType 'ServicePrincipal' -RoleDefinitionName 'Key Vault Secrets User' -Scope $scopeId | Out-Null
+    }
+}
 "
 `;

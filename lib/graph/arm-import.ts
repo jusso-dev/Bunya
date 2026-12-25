@@ -14,7 +14,6 @@ import {
   GRANT_PRINCIPALS,
   GRANT_SCOPES,
   SQL_STANDARD_DTUS,
-  SUFFIXED_NAME_TYPES,
   edgeRoleFor,
   roleNameForId,
   runtimeOfLinuxFx,
@@ -153,19 +152,20 @@ function describeArmResource(written: ArmResource, index: number): string {
 // resource (and everything nested in it) out of the diagram, or null to keep it.
 // A condition is kept only when it evaluates to exactly true; Bunya never
 // guesses, so unresolved or nonboolean results are left out and reported.
-function controlFlowSkip(written: ArmResource, evaluator: Evaluator): string | null {
+// `absent` means the template itself says it is not deployed.
+function controlFlowSkip(written: ArmResource, evaluator: Evaluator): { reason: string; absent: boolean } | null {
   if (written.condition !== undefined) {
     const condition = evaluator.evaluate(written.condition);
     if (condition === UNRESOLVED) {
-      return "its condition depends on values only known at deployment, which Bunya cannot evaluate";
+      return { reason: "its condition depends on values only known at deployment, which Bunya cannot evaluate", absent: false };
     }
-    if (typeof condition !== "boolean") return "its condition is not true or false";
-    if (!condition) return "its condition evaluates to false";
+    if (typeof condition !== "boolean") return { reason: "its condition is not true or false", absent: false };
+    if (!condition) return { reason: "its condition evaluates to false", absent: true };
   }
   if (written.copy !== undefined) {
     const count = evaluator.evaluate(asRecord(written.copy).count);
-    if (count === 0) return "its copy count is 0, so nothing is deployed";
-    return "it is a copy loop and Bunya does not expand loops, so draw one resource for each instance yourself";
+    if (count === 0) return { reason: "its copy count is 0, so nothing is deployed", absent: true };
+    return { reason: "it is a copy loop and Bunya does not expand loops, so draw one resource for each instance yourself", absent: false };
   }
   return null;
 }
@@ -180,10 +180,19 @@ function flattenResources(
   resources.forEach((value, index) => {
     const written = asRecord(value) as ArmResource;
     if (written.existing === true) return;
-    const skipReason = controlFlowSkip(written, evaluator);
-    if (skipReason) {
+    const skip = controlFlowSkip(written, evaluator);
+    if (skip) {
       const nested = nestedCount(written);
-      warnings.push(`${describeArmResource(written, index)} was left out: ${skipReason}.${nested > 0 ? ` Its ${nested} nested resource${nested === 1 ? "" : "s"} were left out too.` : ""}`);
+      warnings.push(`${describeArmResource(written, index)} was left out: ${skip.reason}.${nested > 0 ? ` Its ${nested} nested resource${nested === 1 ? "" : "s"} were left out too.` : ""}`);
+      const child = String(written.type).toLowerCase();
+      if (!skip.absent && (parent ? `${parent.type}/${child}`.toLowerCase() : child) === NSG_RULE_TYPE) {
+        // Keep an empty entry, so its NSG still knows a rule is missing.
+        const writtenName = String(written.name);
+        const named = evaluator.evaluateLenient(written.name);
+        const nsgName = parent?.fullName ?? ((typeof named === "string" && !isExpression(named) && named.split("/")[0]) || cleanName(writtenName, ""));
+        const name = cleanName(writtenName, `rule-${index + 1}`);
+        out.push({ raw: { type: NSG_RULE_TYPE, name }, expanded: {}, type: NSG_RULE_TYPE, name, fullName: `${nsgName}/${name}`, parentName: nsgName });
+      }
       return;
     }
     const rawType = resolvedString(evaluator.evaluate(written.type));
@@ -512,26 +521,7 @@ function armProperties(type: ServiceType, resource: FlatArmResource, allResource
       };
     }
     case "networkSecurityGroup": {
-      const PROTOCOLS = new Set(["Tcp", "Udp", "Icmp", "*"]);
-      const rules = asArray(props.securityRules).flatMap((value) => {
-        const rule = asRecord(value);
-        const p = asRecord(rule.properties);
-        const direction = asString(p.direction);
-        const access = asString(p.access);
-        const priority = asNumber(p.priority);
-        if ((direction !== "Inbound" && direction !== "Outbound") || (access !== "Allow" && access !== "Deny") || priority === undefined) return [];
-        const protocol = asString(p.protocol) ?? "*";
-        return [{
-          name: asString(rule.name) ?? `rule-${priority}`,
-          priority: Math.min(4096, Math.max(100, Math.round(priority))),
-          direction,
-          access,
-          protocol: PROTOCOLS.has(protocol) ? protocol : "*",
-          sourceAddressPrefix: asString(p.sourceAddressPrefix) ?? asString(asArray(p.sourceAddressPrefixes)[0]) ?? "*",
-          destinationAddressPrefix: asString(p.destinationAddressPrefix) ?? asString(asArray(p.destinationAddressPrefixes)[0]) ?? "*",
-          destinationPortRange: asString(p.destinationPortRange) ?? asString(asArray(p.destinationPortRanges)[0]) ?? "*",
-        }];
-      });
+      const { rules, omitted } = nsgRules(resource, allResources, warnings);
       if (rules.length > 0) {
         warnings.push(`Network Security Group ${resource.name}: its ${rules.length} rule${rules.length === 1 ? " is" : "s are"} shown in the inspector, but deployment exports do not emit NSG rules yet, so they stay blocked while the NSG has rules or subnets.`);
       }
@@ -541,6 +531,7 @@ function armProperties(type: ServiceType, resource: FlatArmResource, allResource
         defaultDeny: false,
         inboundRules: rules.filter((rule) => rule.direction === "Inbound"),
         outboundRules: rules.filter((rule) => rule.direction === "Outbound"),
+        omittedRules: omitted,
       };
     }
     case "frontDoor":
@@ -551,6 +542,78 @@ function armProperties(type: ServiceType, resource: FlatArmResource, allResource
       warnings.push(`${getServiceDefinition(type).label} ${resource.name}: ARM configuration is not mapped; Bunya defaults were used.`);
       return {};
   }
+}
+
+// Names Azure accepts for the globally unique types exports otherwise suffix. A
+// name that does not match is not the real one (a parameter without a default
+// stands for itself), so it is not kept as if it were.
+const EXACT_NAMES: Partial<Record<ServiceType, RegExp>> = {
+  storageAccount: /^[a-z0-9]{3,24}$/,
+  keyVault: /^(?=.{3,24}$)[A-Za-z](?:-?[A-Za-z0-9])+$/,
+};
+
+const NSG_PROTOCOLS: Record<string, string> = { tcp: "Tcp", udp: "Udp", icmp: "Icmp", "*": "*" };
+const NSG_RULE_TYPE = "microsoft.network/networksecuritygroups/securityrules";
+
+// Rules declared inside the NSG and as child resources. ARM writes a prefix or
+// port as one value or a list; Bunya keeps lists comma-separated. A rule Bunya
+// cannot represent is left out and listed in `omitted`, never widened to "any".
+function nsgRules(nsg: FlatArmResource, allResources: FlatArmResource[], warnings: string[]) {
+  const children = allResources.filter(
+    (candidate) => candidate.type.toLowerCase() === NSG_RULE_TYPE && (candidate.parentName ?? candidate.fullName.split("/")[0]).toLowerCase() === nsg.fullName.toLowerCase(),
+  );
+  const written = asRecord(nsg.raw.properties);
+  const declared = [
+    ...asArray(written.securityRules).map((value) => ({ name: asString(asRecord(value).name), properties: asRecord(asRecord(value).properties) })),
+    ...children.map((child) => ({ name: child.name.split("/").at(-1), properties: asRecord(child.raw.properties) })),
+  ];
+  const oneOf = <T extends string>(value: unknown, allowed: readonly T[]): T | undefined =>
+    allowed.find((candidate) => candidate.toLowerCase() === asString(value)?.toLowerCase());
+
+  const omitted: string[] = [];
+  // The whole list can come from a parameter or a copy loop.
+  if (isExpression(nsg.raw.properties) || (written.securityRules && !Array.isArray(written.securityRules)) || asArray(written.copy).some((loop) => asRecord(loop).name === "securityRules")) {
+    warnings.push(`Network Security Group ${nsg.name}: its rules are a copy loop or only known at deployment, so they were left out; checks on this NSG do not cover them.`);
+    omitted.push("securityRules");
+  }
+  const rules = declared.flatMap(({ name, properties: p }) => {
+    // The single value and the list are alternatives; undefined when neither is readable.
+    const listed = (single: unknown, many: unknown): string | undefined => {
+      const values = [...asArray(many), ...(single === undefined || single === "" ? [] : [single])];
+      const texts = values.map((value) => asString(value)?.trim());
+      return texts.length > 0 && texts.every((text): text is string => !!text && !isExpression(text)) ? texts.join(",") : undefined;
+    };
+    const direction = oneOf(p.direction, ["Inbound", "Outbound"] as const);
+    const access = oneOf(p.access, ["Allow", "Deny"] as const);
+    const priority = asNumber(p.priority);
+    const protocol = NSG_PROTOCOLS[(asString(p.protocol) ?? "").toLowerCase()];
+    const source = listed(p.sourceAddressPrefix, p.sourceAddressPrefixes);
+    const destination = listed(p.destinationAddressPrefix, p.destinationAddressPrefixes);
+    const ports = listed(p.destinationPortRange, p.destinationPortRanges);
+    const sourcePorts = listed(p.sourcePortRange, p.sourcePortRanges) ?? "*";
+    const label = name && !isExpression(name) ? name : (priority === undefined ? "unnamed" : `rule-${priority}`);
+    if (!direction || !access || priority === undefined || !protocol || !source || !destination || !ports) {
+      const usesGroups = asArray(p.sourceApplicationSecurityGroups).length + asArray(p.destinationApplicationSecurityGroups).length > 0;
+      const reason = usesGroups ? "application security groups are not modelled" : !protocol && resolvedString(p.protocol) ? `protocol "${resolvedString(p.protocol)}" is not modelled` : "a setting is missing or only known at deployment";
+      warnings.push(`Network Security Group ${nsg.name}: rule "${label}" was left out because ${reason}; checks on this NSG do not cover it.`);
+      omitted.push(label);
+      return [];
+    }
+    if (sourcePorts !== "*") {
+      warnings.push(`Network Security Group ${nsg.name}: rule "${label}" is limited to source ports ${sourcePorts}, which Bunya does not model; it is shown for every source port.`);
+    }
+    return [{
+      name: label,
+      priority: Math.min(4096, Math.max(100, Math.round(priority))),
+      direction,
+      access,
+      protocol,
+      sourceAddressPrefix: source,
+      destinationAddressPrefix: destination,
+      destinationPortRange: ports,
+    }];
+  });
+  return { rules, omitted };
 }
 
 // The agent is installed as an extension, inline in the scale set's
@@ -592,6 +655,18 @@ function validatedProperties(type: ServiceType, resource: FlatArmResource, prope
   const details = [...invalidKeys].map((key) => `${key} ${JSON.stringify(safe[key])}`).join(", ");
   warnings.push(`${definition.label} ${resource.name}: unsupported ${details}; used Bunya defaults for these properties.`);
   return validated;
+}
+
+// Azure SQL endpoints connect to the logical server, which Bunya draws as part
+// of its database.
+function databaseOfServer(ref: unknown, resources: ImportedResource[]): GraphNode | undefined {
+  if (typeof ref !== "string" || !/microsoft\.sql\/servers/i.test(ref)) return undefined;
+  const lower = ref.toLowerCase();
+  return resources.find(({ node, flat }) => {
+    if (node.type !== "sqlDatabase") return false;
+    const server = flat.fullName.split("/")[0].toLowerCase();
+    return lower.includes(`'${server}'`) || new RegExp(`/servers/${server.replace(/[^a-z0-9-]/g, "\\$&")}(?![a-z0-9-])`).test(lower);
+  })?.node;
 }
 
 function findReferencedNode(
@@ -1015,7 +1090,13 @@ function inferEdges(resources: ImportedResource[], allResources: FlatArmResource
           asArray(props.manualPrivateLinkServiceConnections)[0],
       );
       const connectionProps = asRecord(connection.properties);
-      addEdge(edges, node, findReferencedNode(connectionProps.privateLinkServiceId, resources), "network");
+      const target = connectionProps.privateLinkServiceId;
+      if (isExpression(target) && /\bif\s*\(/i.test(String(target))) {
+        // Either branch may be deployed; drawing one would be a guess.
+        warnings.push(`Private Endpoint ${flat.name}: the service it connects to depends on values only known at deployment, so it is not connected; draw a network edge to the right one.`);
+      } else {
+        addEdge(edges, node, findReferencedNode(target, resources) ?? databaseOfServer(target, resources), "network");
+      }
     }
   }
   return edges;
@@ -1255,7 +1336,7 @@ export function parseArmTemplate(text: string): ArmImportResult {
         type,
         name: def.label,
         resourceName,
-        ...(resourceName === armName && SUFFIXED_NAME_TYPES.has(type) ? { exactName: true } : {}),
+        ...(resourceName === armName && EXACT_NAMES[type]?.test(resourceName) ? { exactName: true } : {}),
         position: { x: 0, y: 0 },
         properties: validatedProperties(type, resource, read, warnings),
       };
