@@ -31,8 +31,8 @@ importers:
         specifier: ^1.32.3
         version: 1.32.3(zod@4.6.7)
       html-to-image:
-        specifier: 1.11.13
-        version: 1.11.13
+        specifier: 2.3.4
+        version: 2.3.4
       jszip:
         specifier: ^3.10.2
         version: 3.10.2
@@ -2185,8 +2185,8 @@ packages:
     resolution: {integrity: sha512-UikN5yr7xsCDAq87Or5or0PAlD3HJJOKVzM05az588WnpDJ4Ux7a2A53Qi6gofGg2/EtvF/H4hCi/TXfCW4Y6w==}
     engines: {node: ^22.13.0 || >=24.0.0}
 
-  html-to-image@1.11.13:
-    resolution: {integrity: sha512-cuOPoI7WApyhBElTTb9oqsawRvZ0rHhaHwghRLlTuffoD1B2aDemlCruLeZrUIIdvG7gs9xeELEPm6PhuASqrg==}
+  html-to-image@2.3.4:
+    resolution: {integrity: sha512-Iypc7R7tB6TsCRDGcItlzoLY4m6MdkiBZPCCigC8rinoM/JVU3OCWaXY+HJBdqnCc41h1wQg8Tgv3I2I7TtCEw==}
 
   http-errors@2.0.1:
     resolution: {integrity: sha512-4FbRdAX+bSdmo4AUFuS0WNiPz8NgFt+r8ThgNWmlrjQjt1Q7ZR9+zTlce2859x4KSXrwIsaeTqDoKQmtP8pLmQ==}
@@ -3455,6 +3455,12 @@ snapshots:
     dependencies:
       axe-core: 4.14.1
       playwright-core: 1.66.1
+
+  '@babel/code-frame@7.29.20':
+    dependencies:
+      '@babel/helper-validator-identifier': 7.29.20
+      js-tokens: 4.0.0
+      picocolors: 1.1.1
 
   '@babel/code-frame@7.29.20':
     dependencies:
@@ -5565,7 +5571,7 @@ snapshots:
     transitivePeerDependencies:
       - '@noble/hashes'
 
-  html-to-image@1.11.13: {}
+  html-to-image@2.3.4: {}
 
   http-errors@2.0.1:
     dependencies:
