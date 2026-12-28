@@ -28,14 +28,44 @@ async function current(page: Page, type: string) {
   return { x: node.position.x, y: node.position.y, parentId: node.parentId ?? null };
 }
 
-// A real pointer gesture: press, many small moves, release.
-async function dragBy(page: Page, locator: ReturnType<Page["locator"]>, dx: number, dy: number, grab = { x: 10, y: 10 }) {
+// Where a drag left the node. Autosave can also run part-way through a slow
+// drag, so a saved position that merely differs from the old one may be stale:
+// wait until the saved copy matches where the canvas draws the node.
+async function dropped(page: Page, type: string) {
+  await expect.poll(async () => {
+    const nodes = await saved(page);
+    const node = nodes.find((candidate) => candidate.type === type);
+    if (!node) return "not saved";
+    const position = { ...node.position };
+    for (let parent = nodes.find(({ id }) => id === node.parentId); parent; parent = nodes.find(({ id }) => id === parent!.parentId)) {
+      position.x += parent.position.x;
+      position.y += parent.position.y;
+    }
+    const drawn = await page.locator(`.react-flow__node[data-id="${node.id}"]`).evaluate((element) => {
+      const { e, f } = new DOMMatrix(getComputedStyle(element).transform);
+      return { x: e, y: f };
+    });
+    return Math.hypot(drawn.x - position.x, drawn.y - position.y) < 1 ? "saved" : "stale";
+  }).toBe("saved");
+  return current(page, type);
+}
+
+// A real pointer gesture: press, many small moves, release. `midway` runs with
+// the pointer still down, half-way along.
+async function dragBy(
+  page: Page, locator: ReturnType<Page["locator"]>, dx: number, dy: number,
+  { grab = { x: 10, y: 10 }, midway }: { grab?: { x: number; y: number }; midway?: () => Promise<void> } = {},
+) {
   const box = (await locator.boundingBox())!;
   const startX = box.x + grab.x;
   const startY = box.y + grab.y;
   await page.mouse.move(startX, startY);
   await page.mouse.down();
-  await page.mouse.move(startX + dx, startY + dy, { steps: 25 });
+  if (midway) {
+    await page.mouse.move(startX + dx / 2, startY + dy / 2, { steps: 12 });
+    await midway();
+  }
+  await page.mouse.move(startX + dx, startY + dy, { steps: midway ? 13 : 25 });
   await page.mouse.up();
 }
 
@@ -72,11 +102,18 @@ test("one drag within its Resource Group is one undo step", async ({ page }) => 
   await addStorageInGroup(page);
   const storage = page.locator(".react-flow__node-service");
   const before = await current(page, "storageAccount");
-  await dragBy(page, storage, 112, 64);
-  await expect.poll(async () => (await current(page, "storageAccount")).x).toBeGreaterThan(before.x);
-  const after = await current(page, "storageAccount");
+  // Hold the drag until autosave has stored a part-way position: that must not
+  // become the drop position or an undo step of its own.
+  let partWay = before;
+  await dragBy(page, storage, 112, 64, {
+    midway: async () => {
+      await expect.poll(async () => (await current(page, "storageAccount")).x).toBeGreaterThan(before.x);
+      partWay = await current(page, "storageAccount");
+    },
+  });
+  const after = await dropped(page, "storageAccount");
+  expect(after.x).toBeGreaterThan(partWay.x);
   expect(after.parentId).toBe(before.parentId);
-  await settleSaved(page, "storageAccount", after);
 
   await undo(page).click();
   await settleSaved(page, "storageAccount", before);
@@ -103,8 +140,7 @@ test("dragging a service into a Resource Group and undoing puts it back outside"
   await dragBy(page, storage, groupBox.x + groupBox.width / 2 - storageBox.x, groupBox.y + groupBox.height / 2 - storageBox.y);
   const groupId = (await savedNode(page, "resourceGroup")).id;
   await expect.poll(async () => (await current(page, "storageAccount")).parentId).toBe(groupId);
-  const after = await current(page, "storageAccount");
-  await settleSaved(page, "storageAccount", after);
+  const after = await dropped(page, "storageAccount");
 
   await undo(page).click();
   await settleSaved(page, "storageAccount", before);
@@ -121,10 +157,9 @@ test("dragging a Resource Group is undoable", async ({ page }) => {
   await addStorageInGroup(page);
   const group = page.locator(".react-flow__node-container");
   const before = await current(page, "resourceGroup");
-  await dragBy(page, group, 48, 80, { x: 6, y: 6 });
-  await expect.poll(async () => (await current(page, "resourceGroup")).y).toBeGreaterThan(before.y);
-  const after = await current(page, "resourceGroup");
-  await settleSaved(page, "resourceGroup", after);
+  await dragBy(page, group, 48, 80, { grab: { x: 6, y: 6 } });
+  const after = await dropped(page, "resourceGroup");
+  expect(after.y).toBeGreaterThan(before.y);
 
   await undo(page).click();
   await settleSaved(page, "resourceGroup", before);
