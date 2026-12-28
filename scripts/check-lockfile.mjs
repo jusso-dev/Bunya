@@ -15,15 +15,22 @@ export function lockfileProblems(text) {
   const problems = [];
   // The mappings open at the current line, outermost first.
   const open = [];
+  // Indent of the key whose block scalar (`key: |-`) is being read, or -1.
+  let scalar = -1;
   text.split(/\r?\n/).forEach((line, index) => {
     const number = index + 1;
     if (/^(<{7}|={7}|>{7})( |$)/.test(line)) {
       problems.push(`line ${number}: unresolved merge conflict marker`);
       return;
     }
+    if (scalar >= 0) {
+      if (line.trim() === "" || line.search(/\S/) > scalar) return;
+      scalar = -1;
+    }
     const match = KEY.exec(line);
     if (!match) return;
     const indent = match[1].length;
+    if (/^\s*[|>][-+\d]*\s*$/.test(line.slice(match[0].length))) scalar = indent;
     const key = match[2].replace(/^(['"])(.*)\1$/, "$2");
     while (open.length > 0 && open[open.length - 1].indent > indent) open.pop();
     if (open.length === 0 || open[open.length - 1].indent < indent) open.push({ indent, keys: new Map() });

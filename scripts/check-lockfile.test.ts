@@ -25,6 +25,12 @@ describe("lockfileProblems", () => {
     expect(lockfileProblems(`packages:\n\n${entry}\nsnapshots:\n\n${entry}`)).toEqual([]);
   });
 
+  it("ignores text in block scalars, then carries on checking", () => {
+    const text = "a:\n  deprecated: |-\n    Note: one\n\n    Note: two\n  b: 1\n";
+    expect(lockfileProblems(text)).toEqual([]);
+    expect(lockfileProblems(`${text}  b: 2\n`)).toEqual(["line 7: duplicate key \"b\" (first defined on line 6)"]);
+  });
+
   it("reports conflict markers", () => {
     expect(lockfileProblems("a: 1\n<<<<<<< HEAD\nb: 1\n")).toEqual(["line 2: unresolved merge conflict marker"]);
   });
